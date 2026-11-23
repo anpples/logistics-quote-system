@@ -83,6 +83,23 @@
 
     var channelChecks = document.getElementById("channel-checks");
     channelChecks.replaceChildren();
+    if (Array.isArray(data.channels)) {
+      var incomingKeys = new Set(data.channels.map(function (channel) {
+        return channel.key;
+      }));
+      var removedChannels = window.Pricing.CHANNELS.filter(function (channel) {
+        return channel.company === data.updatedCompany &&
+          !incomingKeys.has(channel.key);
+      }).map(function (channel) { return channel.name; });
+      if (removedChannels.length) {
+        channelChecks.appendChild(node(
+          "p",
+          "channel-warning",
+          "新价表没有以下旧渠道，确认启用后将停止为其报价：" +
+            removedChannels.join("、")
+        ));
+      }
+    }
     data.channelSummaries.forEach(function (channel) {
       var item = node("div", "channel-check");
       item.appendChild(node("strong", "", channel.name));

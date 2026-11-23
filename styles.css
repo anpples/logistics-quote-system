@@ -865,6 +865,18 @@ h1 {
   margin: 16px 0;
 }
 
+.channel-warning {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 11px 13px;
+  border: 1px solid #e8bf79;
+  border-radius: 8px;
+  color: #75430b;
+  background: #fff3db;
+  font-size: 0.74rem;
+  line-height: 1.5;
+}
+
 .channel-check {
   padding: 10px 11px;
   border: 1px solid #e7eae7;

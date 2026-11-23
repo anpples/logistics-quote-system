@@ -141,6 +141,12 @@ SHANGPAI_CHANNEL_DEFINITIONS = [
         "cargoType": "普货",
     },
     {
+        "key": "sp_us_economy_battery",
+        "name": "商派美国特惠带电",
+        "fullName": "云途商派专线（特惠带电）",
+        "cargoType": "带电",
+    },
+    {
         "key": "sp_ca_economy_general",
         "name": "商派加拿大特惠普货",
         "fullName": "云途加拿大商派专线（特惠普货）",
@@ -812,15 +818,19 @@ def parse_shangpai_workbook(content: bytes) -> list[dict[str, Any]]:
             shared = _load_shared_strings(book)
         except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
             raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        missing = [
-            definition["fullName"]
-            for definition in SHANGPAI_CHANNEL_DEFINITIONS
-            if definition["fullName"] not in paths
+        available = [
+            definition for definition in SHANGPAI_CHANNEL_DEFINITIONS
+            if definition["fullName"] in paths
         ]
-        if missing:
-            raise ImportValidationError(["缺少工作表：" + "、".join(missing)])
+        # The carrier changes its product lineup between price books. Require
+        # a substantial recognizable set, but do not demand discontinued tabs.
+        if len(available) < 7:
+            raise ImportValidationError([
+                "云途商派价格表只识别到 " + str(len(available))
+                + " 张渠道工作表，至少需要 7 张；请检查文件是否完整或渠道名称是否变更"
+            ])
         channels = []
-        for base_definition in SHANGPAI_CHANNEL_DEFINITIONS:
+        for base_definition in available:
             definition = {
                 **base_definition,
                 "company": "云途商派",
@@ -2418,7 +2428,7 @@ def parse_price_workbook(content: bytes) -> list[dict[str, Any]]:
     }
     if yuntu_sheets.issubset(paths):
         return parse_yuntu_workbook(content)
-    if shangpai_sheets.issubset(paths):
+    if shangpai_sheets.intersection(paths):
         return parse_shangpai_workbook(content)
     if chc_sheets.issubset(paths):
         return parse_chc_workbook(content)
