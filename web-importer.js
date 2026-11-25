@@ -10,16 +10,12 @@
 
   function loadScript(source) {
     return new Promise(function (resolve, reject) {
-      var existing = document.querySelector('script[data-runtime="pyodide"]');
-      if (existing) {
-        existing.addEventListener("load", resolve, { once: true });
-        existing.addEventListener("error", reject, { once: true });
-        return;
-      }
       var script = document.createElement("script");
       script.src = source;
-      script.dataset.runtime = "pyodide";
-      script.onload = resolve;
+      script.onload = function () {
+        script.remove();
+        resolve();
+      };
       script.onerror = function () {
         script.remove();
         reject(new Error("Excel解析引擎下载失败，请检查网络后重试"));
@@ -28,14 +24,12 @@
     });
   }
 
-  async function loadRuntimeScript() {
-    try {
-      await loadScript(PYODIDE_LOCAL_BASE + "pyodide.js");
-      return PYODIDE_LOCAL_BASE;
-    } catch (_localError) {
-      await loadScript(PYODIDE_CDN_BASE + "pyodide.js");
-      return PYODIDE_CDN_BASE;
+  async function initializeRuntime(base) {
+    await loadScript(base + "pyodide.js");
+    if (typeof root.loadPyodide !== "function") {
+      throw new Error("Excel解析引擎脚本未正确加载");
     }
+    return root.loadPyodide({ indexURL: base });
   }
 
   async function loadRuntime(onProgress) {
@@ -46,11 +40,17 @@
       if (onProgress) {
         onProgress("首次使用正在加载Excel解析引擎，请稍候…");
       }
-      var runtimeBase = PYODIDE_LOCAL_BASE;
-      if (typeof root.loadPyodide !== "function") {
-        runtimeBase = await loadRuntimeScript();
+      var pyodide;
+      try {
+        pyodide = await initializeRuntime(PYODIDE_LOCAL_BASE);
+      } catch (localError) {
+        try {
+          pyodide = await initializeRuntime(PYODIDE_CDN_BASE);
+        } catch (fallbackError) {
+          console.warn("Excel解析引擎初始化失败", localError, fallbackError);
+          throw new Error("Excel解析引擎初始化失败，请检查网络后重试");
+        }
       }
-      var pyodide = await root.loadPyodide({ indexURL: runtimeBase });
       var sourceResponse = await fetch("importer.py", { cache: "no-store" });
       if (!sourceResponse.ok) {
         throw new Error("无法读取物流价格表解析规则");
@@ -102,10 +102,10 @@ def _web_price_preview():
         }, ensure_ascii=False, separators=(",", ":"))
     except ImportValidationError as exc:
         return json.dumps({"ok": False, "errors": exc.errors}, ensure_ascii=False)
-    except Exception:
+    except Exception as exc:
         return json.dumps({
             "ok": False,
-            "errors": ["浏览器无法读取这份Excel，请确认文件未损坏且格式与物流公司原表一致"],
+            "errors": ["Excel解析遇到异常（" + type(exc).__name__ + "），请将此提示发给维护人员"],
         }, ensure_ascii=False)
 
 _web_price_preview()
