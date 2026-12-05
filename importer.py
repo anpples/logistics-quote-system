@@ -895,6 +895,8 @@ def _wanbang_subchannel(
         return f"{base_key}_{suffix}", product, cargo
     if layout == "main" and product_code.upper().endswith("-ZIP"):
         return f"{base_key}_au_post", product, base_cargo
+    if product_code.upper() in {"EUSLR-RM", "EUSLPHR-RM", "WBSLHC-RM"}:
+        return f"{base_key}_uk_rm", f"{base_name}-RM", base_cargo
     return base_key, base_name, base_cargo
 
 
@@ -912,7 +914,14 @@ def _extract_wanbang_sheet(
     rows: list[tuple[int, dict[int, str]]], effective_date: str,
 ) -> list[dict[str, Any]]:
     sheet_name, base_key, base_name, base_cargo, layout = definition
-    main_layout = layout in {"main", "us"}
+    # Some formerly compact sheets now include a product-name column.
+    expanded_header = any(
+        values.get(8, "").strip() == "重量段"
+        and "RMB/KG" in values.get(9, "").upper()
+        and "操作费" in values.get(10, "")
+        for _, values in rows[:10]
+    )
+    main_layout = layout in {"main", "us"} or expanded_header
     weight_col, price_col, fee_col = (8, 9, 10) if main_layout else (7, 8, 9)
     transit_col = 5 if main_layout else 3
     channels: dict[str, dict[str, Any]] = {}
@@ -944,6 +953,12 @@ def _extract_wanbang_sheet(
             minimum = 0.0
         elif values.get(transit_col, "").strip():
             transit = values[transit_col].strip()
+        if main_layout and not country_cell and values.get(4, "").strip():
+            # The country cell can span multiple products (e.g. UK regular and RM).
+            product = values.get(3, "").strip()
+            product_code = values[4].strip()
+            zone = ""
+            minimum = 0.0
         if not country:
             errors.append(f"{sheet_name}：第 {row_number} 行缺少国家")
             continue
@@ -1001,7 +1016,9 @@ def _extract_wanbang_sheet(
             for previous, current in zip(group, group[1:]):
                 if current["minKg"] < previous["maxKg"] - 1e-9:
                     raise ImportValidationError([
-                        f"{sheet_name}：{rate_country} {rate_zone} 重量段重叠"
+                        f"{sheet_name}：{channel['name']}，{rate_country} "
+                        f"{rate_zone} 重量段重叠（第 {previous['sourceRow']}、"
+                        f"{current['sourceRow']} 行）"
                     ])
             for rate in group:
                 rate["minimumWeightKg"] = minimum_for_group
@@ -1037,9 +1054,10 @@ def parse_wanbang_workbook(content: bytes) -> list[dict[str, Any]]:
             rows = _read_sheet(book, shared, paths[definition[0]])
             parsed = _extract_wanbang_sheet(definition, rows, effective_date)
             expected_count = {"main": 2, "simple": 1, "us": 5}[definition[4]]
-            if len(parsed) != expected_count:
+            core_count = sum(c["key"] != f"{definition[1]}_uk_rm" for c in parsed)
+            if core_count != expected_count:
                 raise ImportValidationError([
-                    f"{definition[0]}：应有 {expected_count} 个计费产品，实际读取 {len(parsed)} 个"
+                    f"{definition[0]}：应有 {expected_count} 个基础计费产品，实际读取 {core_count} 个"
                 ])
             channels.extend(parsed)
     keys = [channel["key"] for channel in channels]
