@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import tempfile
+import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -159,6 +161,24 @@ SHANGPAI_CHANNEL_DEFINITIONS = [
         "cargoType": "带电",
     },
 ]
+
+SHANGPAI_PRODUCT_CODES = {
+    "YTSPPH": "sp_us_standard_general",
+    "YTSPDD": "sp_us_standard_battery",
+    "YTCASPDD": "sp_ca_standard_battery",
+    "YTCASPPH": "sp_ca_standard_general",
+    "A01PH": "sp_us_a01_general",
+    "A01DD": "sp_us_a01_battery",
+    "YTSPTHPH": "sp_us_economy_general",
+    "YTSPTHDD": "sp_us_economy_battery",
+    "YTCASPTHPH": "sp_ca_economy_general",
+    "YTCASPTHDD": "sp_ca_economy_battery",
+}
+SHANGPAI_DIRECTORY_LABELS = {
+    1: ("产品名称", "渠道名称"),
+    2: ("产品代码", "渠道代码"),
+    3: ("生效时间", "生效日期"),
+}
 
 CHC_CHANNEL_DEFINITIONS = [
     {
@@ -603,6 +623,14 @@ def _sheet_paths(book: zipfile.ZipFile) -> dict[str, str]:
     return result
 
 
+def _sheet_cell_text(cell: ET.Element, shared: list[str]) -> str:
+    inline = cell.find("m:is", NS)
+    if inline is not None:
+        return "".join(text.text or "" for text in inline.iterfind(".//m:t", NS))
+    raw = cell.findtext("m:v", default="", namespaces=NS)
+    return shared[int(raw)] if raw and cell.attrib.get("t") == "s" else raw
+
+
 def _read_sheet(
     book: zipfile.ZipFile, shared: list[str], sheet_path: str
 ) -> list[tuple[int, dict[int, str]]]:
@@ -612,22 +640,28 @@ def _read_sheet(
         values: dict[int, str] = {}
         for cell in row.findall("m:c", NS):
             reference = cell.attrib.get("r", "")
-            cell_type = cell.attrib.get("t")
-            value_node = cell.find("m:v", NS)
-            inline_node = cell.find("m:is", NS)
-            value = ""
-            if inline_node is not None:
-                value = "".join(
-                    text.text or ""
-                    for text in inline_node.iterfind(".//m:t", NS)
-                )
-            elif value_node is not None:
-                raw = value_node.text or ""
-                value = shared[int(raw)] if cell_type == "s" and raw else raw
+            value = _sheet_cell_text(cell, shared)
             if value:
                 values[_column_number(reference)] = value
         result.append((int(row.attrib["r"]), values))
     return result
+
+
+def _read_sheet_header(book: zipfile.ZipFile, path: str, shared: list[str]) -> list[dict[int, str]]:
+    # Quote books contain large postal-code appendices. Read only the first
+    # twelve rows to identify each sheet without loading those tables.
+    rows: list[dict[int, str]] = []
+    with book.open(path) as stream:
+        for _, row in ET.iterparse(stream, events=("end",)):
+            if row.tag != f"{{{MAIN_NS}}}row":
+                continue
+            if int(row.attrib["r"]) > 12:
+                break
+            rows.append({
+                _column_number(cell.attrib["r"]): _sheet_cell_text(cell, shared)
+                for cell in row.findall("m:c", NS)
+            })
+    return rows
 
 
 def _extract_effective_date(rows: list[tuple[int, dict[int, str]]]) -> str:
@@ -806,7 +840,109 @@ def parse_yuntu_workbook(content: bytes) -> list[dict[str, Any]]:
     return channels
 
 
-def parse_shangpai_workbook(content: bytes) -> list[dict[str, Any]]:
+def _normalized_shangpai_text(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).upper()
+
+
+def _shangpai_columns(
+    headers: dict[int, str], labels: dict[int, tuple[str, ...]],
+) -> dict[int, int]:
+    normalized = {col: _normalized_shangpai_text(value) for col, value in headers.items()}
+    matched = {}
+    for field, aliases in labels.items():
+        columns = [col for col, value in normalized.items() if value in aliases]
+        if len(columns) == 1:
+            matched[field] = columns[0]
+    return matched
+
+
+def _shangpai_catalogue(
+    rows: list[tuple[int, dict[int, str]]], sheet_name: str,
+) -> dict[str, tuple[str, str]]:
+    header = next(
+        ((row, columns) for row, values in rows
+         if len(columns := _shangpai_columns(values, SHANGPAI_DIRECTORY_LABELS)) == 3),
+        None,
+    )
+    if not header:
+        raise ImportValidationError([f"{sheet_name}：找不到产品名称、产品代码和生效时间列"])
+    header_row, columns = header
+    entries = {}
+    errors = []
+    for row, values in rows:
+        if row <= header_row:
+            continue
+        if any(_normalized_shangpai_text(value) == "附件名称" for value in values.values()):
+            break
+        name = values.get(columns[1], "").strip()
+        code = _normalized_shangpai_text(values.get(columns[2], ""))
+        if not name and not code:
+            continue
+        date = re.search(r"\d{4}-\d{2}-\d{2}", values.get(columns[3], ""))
+        if not name or not code or not date:
+            errors.append(f"{sheet_name}：第 {row} 行缺少产品名称、代码或有效日期")
+        elif code in entries:
+            errors.append(f"{sheet_name}：产品代码 {code} 重复")
+        else:
+            entries[code] = (name, date.group())
+    if errors or not entries:
+        raise ImportValidationError(errors or [f"{sheet_name}：没有有效产品条目"])
+    return entries
+
+
+def _extract_shangpai_channel(
+    definition: dict[str, str], rows: list[tuple[int, dict[int, str]]], sheet_name: str, date: str,
+) -> tuple[dict[str, Any], list[str]]:
+    labels = {
+        2: ("国家/地区", "国家或地区", "目的国家/地区", "国家"),
+        3: ("参考时效", "参考时效(工作日)", "时效"),
+        4: ("分区", "区域"),
+        5: ("重量(KG)", "重量段(KG)", "重量区间(KG)"),
+        6: ("进位制(KG)", "计费进位(KG)"),
+        7: ("最低计费重(KG)", "最低计费重量(KG)"),
+        8: ("运费(RMB/KG)", "运费(CNY/KG)", "公斤运费(RMB/KG)"),
+        9: ("挂号费(RMB/票)", "挂号费(CNY/票)"),
+    }
+    header = next(
+        ((row, cols) for row, values in rows[:12] if len(cols := _shangpai_columns(values, labels)) == len(labels)),
+        None,
+    )
+    if not header:
+        return {}, [f"{sheet_name}：找不到完整的费率表头，请核对重量、运费和挂号费的单位"]
+    header_row, columns = header
+    canonical_rows = [(4, {col: aliases[0] for col, aliases in labels.items()})]
+    expected_country = "加拿大" if definition["key"].startswith("sp_ca_") else "美国"
+    errors = []
+    for row, values in rows:
+        if row <= header_row:
+            continue
+        fields = {col: values.get(source, "").strip() for col, source in columns.items()}
+        weight = _normalized_shangpai_text(fields[5])
+        match = WEIGHT_RE.fullmatch(weight)
+        if match or (fields[2] == expected_country and any(fields[col] for col in (5, 8, 9))):
+            try:
+                if not match or fields[2] != expected_country:
+                    raise ValueError
+                low, high = map(float, match.groups())
+                numbers = [float(fields[col]) for col in (8, 9)]
+                numbers += [float(fields[col]) for col in (6, 7) if fields[col]]
+                if not 0 <= low < high or not all(math.isfinite(n) and n >= 0 for n in numbers):
+                    raise ValueError
+            except ValueError:
+                errors.append(f"{sheet_name}：第 {row} 行国家、重量段或费率无效")
+                continue
+            fields[5] = weight
+        canonical_rows.append((row, fields))
+    channel, rate_errors = _extract_channel(definition, canonical_rows)
+    for rate in channel["rates"]:
+        rate["sourceSheet"] = sheet_name
+    channel["effectiveDate"] = date
+    return channel, errors + rate_errors
+
+
+def parse_shangpai_workbook(
+    content: bytes, *, allow_unrecognized: bool = False,
+) -> list[dict[str, Any]]:
     errors = []
     try:
         book = zipfile.ZipFile(io.BytesIO(content))
@@ -816,28 +952,62 @@ def parse_shangpai_workbook(content: bytes) -> list[dict[str, Any]]:
         try:
             paths = _sheet_paths(book)
             shared = _load_shared_strings(book)
+            heads = {name: _read_sheet_header(book, path, shared) for name, path in paths.items()}
         except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
             raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        available = [
-            definition for definition in SHANGPAI_CHANNEL_DEFINITIONS
-            if definition["fullName"] in paths
-        ]
-        # The carrier changes its product lineup between price books. Require
-        # a substantial recognizable set, but do not demand discontinued tabs.
-        if len(available) < 7:
+        definitions = {item["key"]: item for item in SHANGPAI_CHANNEL_DEFINITIONS}
+        known_names = {_normalized_shangpai_text(item["fullName"]) for item in definitions.values()}
+        directory_candidates = []
+        sheet_codes = {}
+        for name, headers in heads.items():
+            values = [_normalized_shangpai_text(v) for row in headers for v in row.values()]
+            codes = {
+                match for value in values
+                for match in re.findall(r"产品代码:([A-Z][A-Z0-9-]*)", value)
+                # A newline before the date is stripped by normalization,
+                # but the following Chinese field name delimits the code.
+            }
+            if codes:
+                sheet_codes[name] = codes
+            if any(len(_shangpai_columns(row, SHANGPAI_DIRECTORY_LABELS)) == 3 for row in headers):
+                directory_candidates.append(name)
+        recognized = (
+            any(codes & SHANGPAI_PRODUCT_CODES.keys() for codes in sheet_codes.values())
+            or any(_normalized_shangpai_text(name) in known_names for name in paths)
+        )
+        if not recognized and allow_unrecognized:
+            return []
+        if len(directory_candidates) != 1:
             raise ImportValidationError([
-                "云途商派价格表只识别到 " + str(len(available))
-                + " 张渠道工作表，至少需要 7 张；请检查文件是否完整或渠道名称是否变更"
+                "云途商派：找不到唯一的产品报价目录，请使用包含产品代码的完整官方价表"
             ])
+        directory = directory_candidates[0]
+        entries = _shangpai_catalogue(_read_sheet(book, shared, paths[directory]), directory)
+        for name, codes in sheet_codes.items():
+            for code in sorted((codes & SHANGPAI_PRODUCT_CODES.keys()) - entries.keys()):
+                errors.append(f"{name}：产品 {code} 有费率页但未列在报价目录，请核对文件")
         channels = []
-        for base_definition in available:
+        for code, (name, date) in entries.items():
+            key = SHANGPAI_PRODUCT_CODES.get(code)
+            if key is None:
+                errors.append(f"报价目录：{name}（{code}）是未配置的新产品，请先核对计费规则")
+                continue
+            base_definition = definitions[key]
+            candidates = [sheet for sheet, codes in sheet_codes.items() if code in codes]
+            if len(candidates) != 1 or sheet_codes[candidates[0]] != {code}:
+                errors.append(f"报价目录：{name}（{code}）应对应唯一费率页，找到 {len(candidates)} 张")
+                continue
+            sheet = candidates[0]
             definition = {
                 **base_definition,
                 "company": "云途商派",
                 "parentCompany": "云途",
             }
-            rows = _read_sheet(book, shared, paths[definition["fullName"]])
-            channel, channel_errors = _extract_channel(definition, rows)
+            rows = _read_sheet(book, shared, paths[sheet])
+            page_date = _extract_effective_date(rows)
+            if page_date != "未识别" and page_date != date:
+                errors.append(f"{sheet}：目录日期 {date} 与费率页日期 {page_date} 不一致")
+            channel, channel_errors = _extract_shangpai_channel(definition, rows, sheet, date)
             channels.append(channel)
             errors.extend(channel_errors)
     if errors:
@@ -2413,9 +2583,6 @@ def parse_price_workbook(content: bytes) -> list[dict[str, Any]]:
     except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
         raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
     yuntu_sheets = {definition["fullName"] for definition in CHANNEL_DEFINITIONS}
-    shangpai_sheets = {
-        definition["fullName"] for definition in SHANGPAI_CHANNEL_DEFINITIONS
-    }
     chc_sheets = {
         definition["fullName"] for definition in CHC_CHANNEL_DEFINITIONS
     }
@@ -2446,8 +2613,6 @@ def parse_price_workbook(content: bytes) -> list[dict[str, Any]]:
     }
     if yuntu_sheets.issubset(paths):
         return parse_yuntu_workbook(content)
-    if shangpai_sheets.intersection(paths):
-        return parse_shangpai_workbook(content)
     if chc_sheets.issubset(paths):
         return parse_chc_workbook(content)
     if wanbang_sheets.issubset(paths):
@@ -2462,6 +2627,9 @@ def parse_price_workbook(content: bytes) -> list[dict[str, Any]]:
         return parse_ubi_main_workbook(content)
     if ubi_canada_sheets.issubset(paths):
         return parse_ubi_canada_workbook(content)
+    shangpai = parse_shangpai_workbook(content, allow_unrecognized=True)
+    if shangpai:
+        return shangpai
     raise ImportValidationError(
         ["无法识别物流公司：当前只支持云途、云途商派、云途CHC、万邦、壹号、远朋、燕文或UBI物流价格表"]
     )
