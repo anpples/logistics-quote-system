@@ -1,7 +1,52 @@
 (function (root) {
   "use strict";
 
-  var fallbackChannels = root.LOGISTICS_CHANNELS || [];
+  // 亚塔通 2701：客户提供的单渠道费率截图，重量按截图的整克区间。
+  var yatatong = {
+    key: "ytt_us_2701",
+    company: "亚塔通",
+    name: "美国标准专线保健品（2701）",
+    fullName: "美国标准专线保健品",
+    productCode: "2701",
+    cargoType: "保健品",
+    rates: [
+      [0.05, 0.1, 119, 25],
+      [0.101, 0.2, 119, 24],
+      [0.201, 0.453, 128, 22],
+      [0.454, 0.7, 128, 20],
+      [0.701, 1.5, 128, 16],
+      [1.501, 2, 128, 16],
+      [2.001, 10, 128, 12],
+    ].map(function (tier, index) {
+      return {
+        country: "美国",
+        zone: "",
+        transitTime: "待承运商确认",
+        minKg: tier[0],
+        maxKg: tier[1],
+        incrementKg: 0,
+        minimumWeightKg: 0,
+        pricePerKg: tier[2],
+        registrationFee: tier[3],
+        sourceSheet: "亚塔通2701费率截图",
+        sourceRow: index + 1,
+      };
+    }),
+  };
+
+  function withYatatong(channels) {
+    return channels.some(function (channel) { return channel.key === yatatong.key; })
+      ? channels
+      : channels.concat(yatatong);
+  }
+
+  var fallbackChannels = withYatatong(root.LOGISTICS_CHANNELS || []);
+
+  function setChannels(channels) {
+    root.LOGISTICS_CHANNELS = channels;
+    root.YUNTU_CHANNELS = channels;
+    return channels;
+  }
 
   function validChannels(channels) {
     return (
@@ -25,7 +70,7 @@
         source: "embedded",
         label: "本地内置价格",
       };
-      return fallbackChannels;
+      return setChannels(fallbackChannels);
     }
 
     try {
@@ -37,8 +82,7 @@
       if (!validChannels(payload.channels)) {
         throw new Error("共享价格数据结构异常");
       }
-      root.LOGISTICS_CHANNELS = payload.channels;
-      root.YUNTU_CHANNELS = payload.channels;
+      var channels = setChannels(withYatatong(payload.channels));
       root.LOGISTICS_PRICE_META = {
         source: payload.source || "shared",
         label:
@@ -49,13 +93,14 @@
         activeVersionId: payload.activeVersionId || "",
         sourceFile: payload.sourceFile || "",
         companyVersions: payload.companyVersions || {},
-        channelCount: payload.channelCount || payload.channels.length,
-        rateCount: payload.rateCount || 0,
+        channelCount: channels.length,
+        rateCount: channels.reduce(function (sum, channel) {
+          return sum + channel.rates.length;
+        }, 0),
       };
-      return payload.channels;
+      return channels;
     } catch (error) {
-      root.LOGISTICS_CHANNELS = fallbackChannels;
-      root.YUNTU_CHANNELS = fallbackChannels;
+      setChannels(fallbackChannels);
       root.LOGISTICS_PRICE_META = {
         source: "embedded-fallback",
         label: "内置价格（共享数据暂不可用）",
