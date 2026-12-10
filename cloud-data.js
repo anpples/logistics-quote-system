@@ -2,6 +2,7 @@
   "use strict";
 
   // 亚塔通 2701：客户提供的单渠道费率截图，重量按截图的整克区间。
+  var yatatongTransit = "8–12 个工作日";
   var yatatong = {
     key: "ytt_us_2701",
     company: "亚塔通",
@@ -21,7 +22,7 @@
       return {
         country: "美国",
         zone: "",
-        transitTime: "待承运商确认",
+        transitTime: yatatongTransit,
         minKg: tier[0],
         maxKg: tier[1],
         incrementKg: 0,
@@ -35,9 +36,20 @@
   };
 
   function withYatatong(channels) {
-    return channels.some(function (channel) { return channel.key === yatatong.key; })
-      ? channels
-      : channels.concat(yatatong);
+    if (!channels.some(function (channel) { return channel.key === yatatong.key; })) {
+      return channels.concat(yatatong);
+    }
+    // A shared snapshot may still contain the initial, unconfirmed transit time.
+    return channels.map(function (channel) {
+      if (channel.key !== yatatong.key) return channel;
+      return Object.assign({}, channel, {
+        rates: channel.rates.map(function (rate) {
+          return !rate.transitTime || rate.transitTime === "待承运商确认"
+            ? Object.assign({}, rate, { transitTime: yatatongTransit })
+            : rate;
+        }),
+      });
+    });
   }
 
   var fallbackChannels = withYatatong(root.LOGISTICS_CHANNELS || []);
