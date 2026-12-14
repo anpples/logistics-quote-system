@@ -2662,25 +2662,34 @@ def _rate_key(channel_key: str, rate: dict[str, Any]) -> tuple[Any, ...]:
     return (
         channel_key,
         rate["country"],
-        rate["zone"],
+        (rate.get("zone") or ""),
         rate["minKg"],
         rate["maxKg"],
     )
 
 
+def _comparison_rates(channels: list[dict[str, Any]], label: str) -> dict:
+    result = {}
+    for channel in channels:
+        name = channel.get("name") or channel.get("key") or "未命名渠道"
+        if not channel.get("key") or not isinstance(channel.get("rates"), list):
+            raise ImportValidationError([f"{label}：{name} 缺少渠道代码或费率列表"])
+        for rate in channel["rates"]:
+            missing = [field for field in ("country", "minKg", "maxKg")
+                       if field not in rate or rate[field] in (None, "")]
+            if missing:
+                fields = "、".join(missing)
+                line = rate.get("sourceRow") or "未知"
+                raise ImportValidationError([f"{label}：{name} 第 {line} 行缺少字段 {fields}"])
+            result[_rate_key(channel["key"], rate)] = (channel, rate)
+    return result
+
+
 def compare_channels(
     current: list[dict[str, Any]], incoming: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    current_map = {
-        _rate_key(channel["key"], rate): (channel, rate)
-        for channel in current
-        for rate in channel["rates"]
-    }
-    incoming_map = {
-        _rate_key(channel["key"], rate): (channel, rate)
-        for channel in incoming
-        for rate in channel["rates"]
-    }
+    current_map = _comparison_rates(current, "当前价格")
+    incoming_map = _comparison_rates(incoming, "更新后价格")
     added_keys = incoming_map.keys() - current_map.keys()
     removed_keys = current_map.keys() - incoming_map.keys()
     common_keys = current_map.keys() & incoming_map.keys()
@@ -2728,7 +2737,7 @@ def compare_channels(
                     "type": change_type,
                     "channel": channel["name"],
                     "country": rate["country"],
-                    "zone": rate["zone"],
+                    "zone": (rate.get("zone") or ""),
                     "tier": f"{rate['minKg']}＜W≤{rate['maxKg']} kg",
                     "differences": differences,
                 }
@@ -2748,7 +2757,7 @@ def compare_channels(
         "channelSummaries": [
             {
                 "name": channel["name"],
-                "effectiveDate": channel["effectiveDate"],
+                "effectiveDate": channel.get("effectiveDate") or "",
                 "rateCount": len(channel["rates"]),
                 "countryCount": len({rate["country"] for rate in channel["rates"]}),
             }
@@ -2825,7 +2834,7 @@ class PriceStore:
                             "appliedAt": datetime.now(timezone.utc).isoformat(),
                             "sourceFile": "当前物流价格快照",
                             "effectiveDates": sorted(
-                                {channel["effectiveDate"] for channel in current}
+                                {date for channel in current if (date := channel.get("effectiveDate"))}
                             ),
                             "rateCount": sum(
                                 len(channel["rates"]) for channel in current
@@ -2873,7 +2882,7 @@ class PriceStore:
                 len(channel["rates"]) for channel in company_channels
             ),
             "effectiveDates": sorted(
-                {channel["effectiveDate"] for channel in company_channels}
+                {date for channel in company_channels if (date := channel.get("effectiveDate"))}
             ),
         }
         if len(parent_companies) == 1:
@@ -2968,7 +2977,7 @@ class PriceStore:
             "appliedAt": datetime.now(timezone.utc).isoformat(),
             "sourceFile": source_file,
             "effectiveDates": sorted(
-                {channel["effectiveDate"] for channel in channels}
+                {date for channel in channels if (date := channel.get("effectiveDate"))}
             ),
             "rateCount": sum(len(channel["rates"]) for channel in channels),
             "action": action,
