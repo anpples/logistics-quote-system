@@ -107,7 +107,7 @@
         node(
           "span",
           "",
-          channel.effectiveDate +
+          (channel.effectiveDate || "未提供生效日期") +
             " · " +
             channel.countryCount +
             "个国家/地区 · " +
