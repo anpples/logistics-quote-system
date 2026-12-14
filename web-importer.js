@@ -85,13 +85,17 @@
     );
     var resultText = await pyodide.runPythonAsync(`
 import json
+import traceback
 
 def _web_price_preview():
+    stage = "读取新价格表"
     try:
         with open("/tmp/logistics-price.xlsx", "rb") as handle:
             incoming = parse_price_workbook(handle.read())
+        stage = "读取当前共享价格"
         with open("/tmp/current-prices.json", "r", encoding="utf-8") as handle:
             current = json.load(handle)
+        stage = "合并渠道并生成差异预览"
         merged = merge_company_channels(current, incoming)
         comparison = compare_channels(current, merged)
         return json.dumps({
@@ -103,9 +107,10 @@ def _web_price_preview():
     except ImportValidationError as exc:
         return json.dumps({"ok": False, "errors": exc.errors}, ensure_ascii=False)
     except Exception as exc:
+        traceback.print_exc()
         return json.dumps({
             "ok": False,
-            "errors": ["Excel解析遇到异常（" + type(exc).__name__ + "），请将此提示发给维护人员"],
+            "errors": [stage + "失败（" + type(exc).__name__ + "），请将此提示发给维护人员"],
         }, ensure_ascii=False)
 
 _web_price_preview()
