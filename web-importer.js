@@ -95,9 +95,19 @@ def _web_price_preview():
         stage = "读取当前共享价格"
         with open("/tmp/current-prices.json", "r", encoding="utf-8") as handle:
             current = json.load(handle)
-        stage = "合并渠道并生成差异预览"
+        if not incoming:
+            raise ImportValidationError(["未读取到有效渠道，未更新价格"])
+        company = incoming[0]["company"]
+        stage = company + "渠道校验"
+        old_company = [channel for channel in current if channel.get("company") == company]
+        other_keys = {channel.get("key") for channel in current if channel.get("company") != company}
+        keys = [channel.get("key") for channel in incoming]
+        if len(set(keys)) != len(keys) or other_keys.intersection(keys):
+            raise ImportValidationError([company + "渠道代码重复或与其他物流商冲突，已停止更新"])
+        stage = company + "差异预览"
+        comparison = compare_channels(old_company, incoming)
+        # Preserve untouched carriers verbatim; the server still validates the full snapshot.
         merged = merge_company_channels(current, incoming)
-        comparison = compare_channels(current, merged)
         return json.dumps({
             "ok": True,
             "updatedCompany": incoming[0]["company"],

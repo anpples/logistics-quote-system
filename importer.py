@@ -650,7 +650,7 @@ def _sheet_paths(book: zipfile.ZipFile) -> dict[str, str]:
         rel_id = sheet.attrib[f"{{{DOC_REL_NS}}}id"]
         target = rel_targets[rel_id].lstrip("/")
         result[name] = target if target.startswith("xl/") else f"xl/{target}"
-    return result
+    return _resolve_sheet_names(result)
 
 
 def _sheet_cell_text(cell: ET.Element, shared: list[str]) -> str:
@@ -2604,63 +2604,93 @@ def parse_ubi_canada_workbook(content: bytes) -> list[dict[str, Any]]:
     return channels
 
 
+def _sheet_identity(name: str) -> str:
+    # Only typography is interchangeable. Preserve service suffixes (RM, PLUS,
+    # battery, postcode groups) and never guess from fuzzy substring scores.
+    return _catalog_text(name).translate(str.maketrans("‐‑‒–—−", "------"))
+
+
+def _carrier_schemas():
+    """One set of required sheet groups for recognition and diagnostics."""
+    def required(names):
+        return tuple((s,) for s in sorted(set(names)))
+
+    return (
+        ("云途", parse_yuntu_workbook, required(d["fullName"] for d in CHANNEL_DEFINITIONS)),
+        ("云途CHC", parse_chc_workbook, required(d["fullName"] for d in CHC_CHANNEL_DEFINITIONS)),
+        ("万邦", parse_wanbang_workbook, required(["总目录"] + [d[0] for d in WANBANG_SHEETS])),
+        ("壹号", parse_one_workbook, required(["目录"] + [d["sheetName"] for d in ONE_CHANNEL_DEFINITIONS])),
+        ("远朋", parse_yuanpeng_workbook, required(["目录"] + [d["sheetName"] for d in YUANPENG_CHANNEL_DEFINITIONS])),
+        ("燕文", parse_yanwen_workbook, tuple(
+            (d["sheetName"], *d.get("sheetAliases", [])) for d in YANWEN_CHANNEL_DEFINITIONS
+        )),
+        ("UBI", parse_ubi_main_workbook, required(d["sheetName"] for d in UBI_MAIN_CHANNEL_DEFINITIONS)),
+        ("UBI加拿大", parse_ubi_canada_workbook, required(
+            ["目录"] + [d["sheetName"] for d in UBI_CANADA_CHANNEL_DEFINITIONS]
+        )),
+    )
+
+
+def _resolve_sheet_names(paths):
+    expected = {name for _, _, groups in _carrier_schemas() for group in groups for name in group}
+    by_id = defaultdict(set)
+    for name in expected:
+        by_id[_sheet_identity(name)].add(name)
+    result, source = {}, {}
+    for actual, path in paths.items():
+        matches = by_id.get(_sheet_identity(actual), set())
+        canonical = next(iter(matches)) if len(matches) == 1 else actual
+        if canonical in result and canonical not in ("目录", "总目录"):
+            raise ImportValidationError([
+                f"工作表「{source[canonical]}」和「{actual}」对应同一渠道，请只保留一张有效费率页"
+            ])
+        if canonical in result:
+            raise ImportValidationError([f"存在多个「{canonical}」，请确认有效目录"])
+        result[canonical] = path
+        source[canonical] = actual
+    return result
+
+
+def _identify_schema(paths):
+    complete, partial = [], []
+    for company, parser, groups in _carrier_schemas():
+        missing = [group[0] for group in groups if not any(name in paths for name in group)]
+        matched = len(groups) - len(missing)
+        if not missing:
+            complete.append((company, parser, groups))
+        elif matched >= 2 and matched * 2 >= len(groups):
+            partial.append((matched / len(groups), company, missing))
+    if len(complete) > 1:
+        raise ImportValidationError(["同时匹配多套价表：" + "、".join(c[0] for c in complete)
+                                     + "。请分别导入各物流商的原表。"])
+    if complete:
+        company, parser, groups = complete[0]
+        for group in groups:
+            found = [name for name in group if name in paths]
+            if len(found) > 1:
+                raise ImportValidationError([company + "同一渠道有多张候选费率页：" + "、".join(found)])
+        return parser, ""
+    if partial:
+        _, company, missing = max(partial)
+        return None, f"疑似{company}价表，缺失或改名的工作表：" + "、".join(missing) + "。请核对原表，未更新任何价格。"
+    return None, ""
+
+
 def parse_price_workbook(content: bytes) -> list[dict[str, Any]]:
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as book:
             paths = _sheet_paths(book)
     except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-        raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-    yuntu_sheets = {definition["fullName"] for definition in CHANNEL_DEFINITIONS}
-    chc_sheets = {
-        definition["fullName"] for definition in CHC_CHANNEL_DEFINITIONS
-    }
-    wanbang_sheets = {definition[0] for definition in WANBANG_SHEETS}
-    one_sheets = {
-        "目录",
-        *(definition["sheetName"] for definition in ONE_CHANNEL_DEFINITIONS),
-    }
-    yuanpeng_sheets = {
-        "目录",
-        *(definition["sheetName"] for definition in YUANPENG_CHANNEL_DEFINITIONS),
-    }
-    has_yanwen_sheets = all(
-        any(
-            sheet_name in paths
-            for sheet_name in [
-                definition["sheetName"],
-                *definition.get("sheetAliases", []),
-            ]
-        )
-        for definition in YANWEN_CHANNEL_DEFINITIONS
-    )
-    ubi_main_sheets = {
-        definition["sheetName"] for definition in UBI_MAIN_CHANNEL_DEFINITIONS
-    }
-    ubi_canada_sheets = {
-        definition["sheetName"] for definition in UBI_CANADA_CHANNEL_DEFINITIONS
-    }
-    if yuntu_sheets.issubset(paths):
-        return parse_yuntu_workbook(content)
-    if chc_sheets.issubset(paths):
-        return parse_chc_workbook(content)
-    if wanbang_sheets.issubset(paths):
-        return parse_wanbang_workbook(content)
-    if one_sheets.issubset(paths):
-        return parse_one_workbook(content)
-    if yuanpeng_sheets.issubset(paths):
-        return parse_yuanpeng_workbook(content)
-    if has_yanwen_sheets:
-        return parse_yanwen_workbook(content)
-    if ubi_main_sheets.issubset(paths):
-        return parse_ubi_main_workbook(content)
-    if ubi_canada_sheets.issubset(paths):
-        return parse_ubi_canada_workbook(content)
+        raise ImportValidationError(["无法读取 Excel 工作簿结构，请使用完整的 .xlsx 原表"]) from exc
+    parser, hint = _identify_schema(paths)
+    if parser:
+        return parser(content)
+    # Shangpai has a variable catalogue and is identified by product codes.
     shangpai = parse_shangpai_workbook(content, allow_unrecognized=True)
     if shangpai:
         return shangpai
-    raise ImportValidationError(
-        ["无法识别物流公司：当前只支持云途、云途商派、云途CHC、万邦、壹号、远朋、燕文或UBI物流价格表"]
-    )
+    raise ImportValidationError([hint or "无法识别物流公司，请检查是否为完整原表。前几张工作表："
+                                 + "、".join(list(paths)[:5])])
 
 
 def merge_company_channels(
