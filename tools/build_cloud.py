@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import subprocess
 from pathlib import Path
 
@@ -41,6 +42,10 @@ def install_cloud_runtime() -> None:
 
 
 def build() -> None:
+    subprocess.run(
+        [sys.executable, '-m', 'unittest', 'test_import_dates', 'test_import_catalogues'],
+        cwd=ROOT, check=True,
+    )
     install_cloud_runtime()
     if OUTPUT.exists():
         shutil.rmtree(OUTPUT)

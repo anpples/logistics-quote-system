@@ -63,10 +63,156 @@
     return String(value);
   }
 
+  var reviewPanel = node("section", "import-review");
+  reviewPanel.hidden = true;
+  previewPanel.before(reviewPanel);
+  var settings, stagedReview, approved, busy = false;
+  function resetSettings() {
+    settings = {sheets: Object.create(null), fields: Object.create(null), skip: []};
+    reviewPanel.replaceChildren();
+    reviewPanel.hidden = true;
+  }
+  resetSettings();
+
+  function invalidate() {
+    stagedToken = "";
+    stagedCloudChannels = null;
+    stagedUpdatedCompany = "";
+    stagedReview = null;
+    approved = null;
+    applyButton.disabled = true;
+    previewPanel.hidden = true;
+  }
+  function dirty() {
+    invalidate();
+    reviewPanel.querySelectorAll(".import-ack").forEach(function(el) { el.remove(); });
+    showStatus("匹配或保留范围已改动。请重新检查，旧预览已失效。", "");
+  }
+  function listPicker(parent, label, options, value, onChange) {
+    var wrap = node("label", "import-picker");
+    wrap.appendChild(node("span", "", label));
+    var select = document.createElement("select");
+    options.forEach(function (entry) {
+      select.appendChild(new Option(entry[1], String(entry[0])));
+    });
+    select.value = String(value);
+    select.addEventListener("change", function () {
+      onChange(select.value);
+      dirty();
+    });
+    wrap.appendChild(select);
+    parent.appendChild(wrap);
+  }
+  function section(parent, title, open) {
+    var el = node("details", "import-section");
+    el.open = !!open;
+    el.appendChild(node("summary", "", title));
+    parent.appendChild(el);
+    return el;
+  }
+  function renderReview(review) {
+    reviewPanel.replaceChildren();
+    reviewPanel.hidden = !review;
+    if (!review) return;
+    stagedReview = review;
+    var held = review.retained;
+    var problems = review.problems;
+    reviewPanel.appendChild(node("h3", "", (review.carrier || "未识别物流商") + " · 导入核对"));
+    reviewPanel.appendChild(node("p", "import-intro",
+      "参与比价 " + review.accepted.length + " 条渠道，保留原价 " + held.length + " 条。仅确认后才会写入共享价格。"));
+    if (problems.length || held.length || review.notices.length || review.manual.length) {
+      var alert = node("div", "import-alert");
+      problems.forEach(function (p) { alert.appendChild(node("p", "", p.sheet + " · " + p.reason)); });
+      held.forEach(function (c) {
+        alert.appendChild(node("p", "", c.name + " · " + c.reason + "，保留原价 " + (c.date || "（日期未知）")));
+      });
+      review.notices.forEach(function (t) { alert.appendChild(node("p", "", t)); });
+      if (review.manual.length) alert.appendChild(node("p", "", "已人工匹配：" + review.manual.join("、")));
+      reviewPanel.appendChild(alert);
+    }
+    if (!review.carrier) {
+      listPicker(reviewPanel, "请选择文件对应的物流商", [["","请选择"]].concat(review.carriers.map(function(n){return [n,n];})),
+        "", function(n){ resetSettings(); settings.carrier = n; previewButton.click(); });
+    }
+    if (review.sheets.length) {
+      var missing = section(reviewPanel, "工作表匹配 · " + review.sheets.length + " 张", true);
+      missing.appendChild(node("p","","仅当原渠道改名时指定对应页。未指定的旧渠道继续沿用原价。"));
+      review.sheets.forEach(function (s) {
+        listPicker(missing, s.name, [["","不替换"]].concat(s.options.map(function(n){return [n,n];})),
+          settings.sheets[s.name] || "", function(v){settings.sheets[s.name] = v;});
+      });
+    }
+    if (review.changes.length) {
+      var rows = section(reviewPanel, "新旧渠道对照与保留选项", true);
+      rows.appendChild(node("p","","按渠道对比生效日、费率档数、国家及重量覆盖。取消勾选可跳过本次更新。"));
+      review.changes.forEach(function(c) {
+        var label = node("label", "import-delta");
+        var tick = document.createElement("input");
+        tick.type = "checkbox"; tick.checked = !c.skip;
+        tick.addEventListener("change", function() {
+          settings.skip = settings.skip.filter(function(k){return k!==c.key;});
+          if (!tick.checked) settings.skip.push(c.key);
+          dirty();
+        });
+        label.appendChild(tick);
+        label.appendChild(node("strong","",c.name));
+        label.appendChild(node("span","",(c.oldDate || (c.oldCount?"日期未知":"新增"))+" → "+c.newDate));
+        label.appendChild(node("span","",c.oldCount+" → "+c.newCount+" 档"));
+        rows.appendChild(label);
+        var notes = [];
+        if (c.older) notes.push("生效日早于现用版本");
+        if (c.tiers) notes.push(c.tiers+" 个国家或分区的重量档变化");
+        if (c.added.length) notes.push("新增 " + c.added.join("、"));
+        if (c.lost.length) notes.push("不再覆盖 " + c.lost.join("、"));
+        if (c.reduced.length) notes.push("重量或分区覆盖缩小 " + c.reduced.join("、"));
+        if (c.layoutChanged) notes.push("表头或字段位置变化");
+        if (notes.length) rows.appendChild(node("p",c.older||c.lost.length||c.reduced.length?"import-risk":"import-notes",notes.join(" · ")));
+      });
+    }
+    if (review.layouts.length) {
+      var mapping=section(reviewPanel,"查看表头与手动匹配字段",problems.length>0);
+      mapping.appendChild(node("p","","列名后显示示例值。选择列前请确认重量单位为 kg、金额为人民币。修改表头行后请先重新检查。本次匹配仅用于当前文件。"));
+      review.layouts.forEach(function(l) {
+        var sub=section(mapping,l.sheet+" · 第 "+l.row+" 行"+(l.issue?" · 待核对":""),!!l.issue);
+        if(l.issue)sub.appendChild(node("p","import-risk",l.issue));
+        var grid=node("div","import-grid");
+        function fields() { return settings.fields[l.id] || (settings.fields[l.id]={columns:{}}); }
+        if(l.rows.length>1) listPicker(grid,"表头行",l.rows,l.row,function(v){
+          settings.fields[l.id]={row:Number(v),columns:{}};
+          grid.querySelectorAll("select").forEach(function(s,i){if(i)s.disabled=true;});
+        });
+        l.fields.forEach(function(f){
+          listPicker(grid,f[1],[[0,"请选择对应列"]].concat(l.choices),f[2],function(v){
+            if (Number(v)) fields().columns[f[0]]=Number(v);
+            else delete fields().columns[f[0]];
+          });
+        });
+        sub.appendChild(grid);
+      });
+    }
+    var controls=node("div","import-controls");
+    function action(label,handler) {
+      var btn=node("button","",label); btn.type="button"; btn.addEventListener("click",handler); controls.appendChild(btn);
+    }
+    action("重新检查并生成预览",function(){previewButton.click();});
+    action("恢复自动识别",function(){ resetSettings(); invalidate(); previewButton.click(); });
+    reviewPanel.appendChild(controls);
+    if (review.ack && !applyButton.disabled && review.accepted.length) {
+      var ack=node("label","import-ack");
+      approved=document.createElement("input");
+      approved.type="checkbox";
+      var box=approved;
+      applyButton.disabled=true;
+      box.addEventListener("change",function(){ if(approved===box && stagedToken && !busy) applyButton.disabled=!box.checked; });
+      ack.append(box,document.createTextNode("我已核对以上提示及保留范围，同意仅更新选中的渠道。"));
+      reviewPanel.appendChild(ack);
+    }
+  }
+
   function renderPreview(data) {
     stagedToken = data.token;
     document.getElementById("preview-file-name").textContent =
-      data.updatedCompany + " · " + data.filename + " · 已通过结构检查";
+      data.updatedCompany + " · " + data.filename + (data.review && data.review.ack ? " · 请核对上方提示" : " · 已通过结构检查");
     var stats = document.getElementById("preview-stats");
     stats.replaceChildren();
     [
@@ -121,13 +267,20 @@
     var totalChanges =
       data.summary.added + data.summary.changed + data.summary.removed;
     var noChanges = document.getElementById("no-price-changes");
+    var companyState = ((window.LOGISTICS_PRICE_META || {}).companyVersions || {})[data.updatedCompany] || {};
+    var metaChanges = data.review && data.review.changes.some(function(c) {
+      return !c.skip && (c.oldDate !== c.newDate || c.layoutChanged || (data.review.snapshots[c.key] && !(companyState.layouts || {})[c.key]));
+    });
     noChanges.hidden = totalChanges !== 0;
     var needsInitialCloudPublish =
       runtimeMode === "cloud" && !cloudHasPublishedPrices;
     noChanges.textContent = needsInitialCloudPublish
       ? "新文件与内置价格完全一致。请确认发布，完成云端价格初始化。"
       : "新文件与当前价格完全一致，无需更新。";
-    applyButton.disabled = totalChanges === 0 && !needsInitialCloudPublish;
+    if (metaChanges && totalChanges === 0) {
+      noChanges.textContent = "费率未变化。确认后仅同步生效日或表头记录，供下次对照。";
+    }
+    applyButton.disabled = totalChanges === 0 && !needsInitialCloudPublish && !metaChanges;
 
     var changeList = document.getElementById("change-list");
     changeList.replaceChildren();
@@ -331,6 +484,11 @@
             (applied ? " · 启用于 " + applied.toLocaleString("zh-CN") : "")
         )
       );
+      if (companyMeta.held && companyMeta.held.length) {
+        card.appendChild(node("p","channel-warning","仍使用旧价：" + channels.filter(function(c){
+          return companyMeta.held.includes(c.key);
+        }).map(function(c){return c.name;}).join("、")));
+      }
       statusList.appendChild(card);
     });
   }
@@ -348,8 +506,8 @@
 
   fileInput.addEventListener("change", function () {
     clearStatus();
-    previewPanel.hidden = true;
-    stagedToken = "";
+    resetSettings();
+    invalidate();
     stagedCloudChannels = null;
     stagedUpdatedCompany = "";
     var file = fileInput.files[0];
@@ -359,10 +517,14 @@
 
   previewButton.addEventListener("click", async function () {
     var file = fileInput.files[0];
-    if (!file) {
+    if (!file || busy) {
       return;
     }
     clearStatus();
+    invalidate();
+    busy = true;
+    fileInput.disabled = true;
+    reviewPanel.inert = true;
     previewButton.disabled = true;
     previewButton.firstChild.textContent = "正在检查价格表… ";
     try {
@@ -371,7 +533,7 @@
         preview = await window.WebPriceImporter.preview(
           file,
           window.Pricing.CHANNELS,
-          function (message) { showStatus(message, ""); }
+          function (message) { showStatus(message, ""); }, settings
         );
         stagedCloudChannels = preview.channels;
         stagedUpdatedCompany = preview.updatedCompany;
@@ -390,28 +552,44 @@
         }
         preview = await response.json();
       }
+      if (runtimeMode === "cloud" && !preview.review) throw new Error("页面版本已更新，请刷新后重新导入");
       renderPreview(preview);
+      renderReview(preview.review);
+      if (preview.review && !preview.review.accepted.length) {
+        invalidate();
+        showStatus("尚未选择可更新的渠道。请在下方核对匹配结果，现有价格保持不变。","error");
+        return;
+      }
+      if (preview.review && preview.review.ack) {
+        showStatus("请先核对下方的保留渠道、覆盖变化或手动匹配。确认前不会更改共享价格。","");
+        return;
+      }
       showStatus("检查通过。请查看下方差异，确认前不会更新价格。", "success");
     } catch (error) {
       previewPanel.hidden = true;
       showStatus(error.message, "error");
     } finally {
+      reviewPanel.inert = false;
+      busy = false;
+      fileInput.disabled = false;
       previewButton.disabled = false;
       previewButton.firstChild.textContent = "检查并生成差异预览 ";
     }
   });
 
   applyButton.addEventListener("click", async function () {
-    if (!stagedToken) {
+    if (!stagedToken || busy || applyButton.disabled || (approved && !approved.checked)) {
       return;
     }
     var confirmation = runtimeMode === "cloud"
       ? "确认启用预览中的新价格吗？启用后所有同事刷新网页都会使用该版本。"
       : "确认启用预览中的新价格吗？当前版本会保留，可稍后恢复。";
+    if (stagedReview) confirmation += "\n参与更新 " + stagedReview.accepted.length + " 条，保留原价 " + stagedReview.retained.length + " 条。";
     if (!window.confirm(confirmation)) {
       return;
     }
     applyButton.disabled = true;
+    busy = fileInput.disabled = previewButton.disabled = reviewPanel.inert = true;
     applyButton.textContent = "正在启用…";
     try {
       var response;
@@ -427,6 +605,8 @@
             sourceFile: fileInput.files[0].name,
             updatedCompany: stagedUpdatedCompany,
             channels: stagedCloudChannels,
+            scope: stagedReview && {keys:stagedReview.accepted, layouts:stagedReview.snapshots,
+              held:stagedReview.retained.map(function(c){return c.key;})},
           }),
         });
       } else {
@@ -445,6 +625,7 @@
       }, 900);
     } catch (error) {
       showStatus(error.message, "error");
+      busy = fileInput.disabled = previewButton.disabled = reviewPanel.inert = false;
       applyButton.disabled = false;
       applyButton.textContent = "确认启用新价格";
     }

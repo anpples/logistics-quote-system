@@ -696,7 +696,7 @@ def _read_sheet_header(book: zipfile.ZipFile, path: str, shared: list[str]) -> l
 
 def _extract_effective_date(rows: list[tuple[int, dict[int, str]]]) -> str:
     for row_number, values in rows:
-        if row_number > 4:
+        if row_number >= getattr(rows, "header_at", 5):
             break
         for col, value in values.items():
             label = re.search(r"生效(?:时间|日期)\s*[：:]?\s*(.*)", value)
@@ -712,7 +712,7 @@ def _validate_header(
     definition: dict[str, str], rows: list[tuple[int, dict[int, str]]]
 ) -> list[str]:
     row_map = {row_number: values for row_number, values in rows}
-    header = row_map.get(4, {})
+    header = row_map.get(getattr(rows,"header_at",4), {})
     required = {
         2: "国家/地区",
         5: "重量",
@@ -842,35 +842,7 @@ def _extract_channel(
 
 
 def parse_yuntu_workbook(content: bytes) -> list[dict[str, Any]]:
-    errors = []
-    try:
-        book = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
-        raise ImportValidationError(["文件不是有效的 .xlsx 工作簿"]) from exc
-    with book:
-        try:
-            paths = _sheet_paths(book)
-            shared = _load_shared_strings(book)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-            raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        missing = [
-            definition["fullName"]
-            for definition in CHANNEL_DEFINITIONS
-            if definition["fullName"] not in paths
-        ]
-        if missing:
-            raise ImportValidationError(
-                ["缺少工作表：" + "、".join(missing)]
-            )
-        channels = []
-        for definition in CHANNEL_DEFINITIONS:
-            rows = _read_sheet(book, shared, paths[definition["fullName"]])
-            channel, channel_errors = _extract_channel(definition, rows)
-            channels.append(channel)
-            errors.extend(channel_errors)
-    if errors:
-        raise ImportValidationError(errors)
-    return channels
+    return _strict_import(content, "云途")
 
 
 def _catalog_text(text: str) -> str:
@@ -890,17 +862,20 @@ def _catalog_columns(
 
 
 def _shangpai_catalogue(
-    rows: list[tuple[int, dict[int, str]]], sheet_name: str,
+    rows: list[tuple[int, dict[int, str]]], sheet_name: str, review=None,
 ) -> dict[str, tuple[str, str]]:
     header = next(
         ((row, columns) for row, values in rows
          if len(columns := _catalog_columns(values, SHANGPAI_DIRECTORY_LABELS)) == 3),
         None,
     )
+    if review is not None:
+        header=review.columns(sheet_name,rows,{1:"product",2:"code",3:"date"})
     if not header:
         raise ImportValidationError([f"{sheet_name}：找不到产品名称、产品代码和生效时间列"])
     header_row, columns = header
     entries = {}
+    duplicates = set()
     errors = []
     for row, values in rows:
         if row <= header_row:
@@ -912,13 +887,18 @@ def _shangpai_catalogue(
         if not name and not code:
             continue
         date = _price_date(values.get(columns[3], ""), rows)
-        if not name or not code or date == "未识别":
+        if code in entries or code in duplicates:
+            entries.pop(code, None)
+            duplicates.add(code)
+            errors.append(f"{sheet_name}：产品代码 {code} 重复，已跳过")
+        elif not name or not code or date == "未识别":
             errors.append(f"{sheet_name}：第 {row} 行缺少产品名称、代码或有效日期")
-        elif code in entries:
-            errors.append(f"{sheet_name}：产品代码 {code} 重复")
         else:
             entries[code] = (name, date)
-    if errors or not entries:
+    if review is not None and entries:
+        for error in errors:
+            review.fail(sheet_name,error)
+    elif errors or not entries:
         raise ImportValidationError(errors or [f"{sheet_name}：没有有效产品条目"])
     return entries
 
@@ -937,7 +917,7 @@ def _extract_shangpai_channel(
         9: ("挂号费(RMB/票)", "挂号费(CNY/票)"),
     }
     header = next(
-        ((row, cols) for row, values in rows[:12] if len(cols := _catalog_columns(values, labels)) == len(labels)),
+        ((row, cols) for row, values in rows[:40] if len(cols := _catalog_columns(values, labels)) == len(labels)),
         None,
     )
     if not header:
@@ -974,7 +954,7 @@ def _extract_shangpai_channel(
 
 
 def parse_shangpai_workbook(
-    content: bytes, *, allow_unrecognized: bool = False,
+    content: bytes, *, allow_unrecognized: bool = False, review=None,
 ) -> list[dict[str, Any]]:
     errors = []
     try:
@@ -1010,12 +990,26 @@ def parse_shangpai_workbook(
         )
         if not recognized and allow_unrecognized:
             return []
+        if review is not None and len(directory_candidates)!=1:
+            review.sheet_choices.append({"name":"商派报价目录", "options":list(paths)})
+            chosen=review.options.get("sheets",{}).get("商派报价目录")
+            if chosen not in paths:
+                review.fail("商派报价目录","请指定含产品代码的报价目录")
+                return []
+            review.manual.append(chosen)
+            directory_candidates=[chosen]
         if len(directory_candidates) != 1:
             raise ImportValidationError([
                 "云途商派：找不到唯一的产品报价目录，请使用包含产品代码的完整官方价表"
             ])
         directory = directory_candidates[0]
-        entries = _shangpai_catalogue(_read_sheet(book, shared, paths[directory]), directory)
+        try:
+            entries = _shangpai_catalogue(_read_sheet(book, shared, paths[directory]), directory, review)
+        except ImportValidationError as exc:
+            if review is None:
+                raise
+            review.fail(directory,exc)
+            return []
         for name, codes in sheet_codes.items():
             for code in sorted((codes & SHANGPAI_PRODUCT_CODES.keys()) - entries.keys()):
                 errors.append(f"{name}：产品 {code} 有费率页但未列在报价目录，请核对文件")
@@ -1037,45 +1031,36 @@ def parse_shangpai_workbook(
                 "parentCompany": "云途",
             }
             rows = _read_sheet(book, shared, paths[sheet])
+            if review is not None:
+                try:
+                    mapped = _adapt(sheet,rows,_YT,review)
+                    date_on_page = _extract_effective_date(mapped)
+                    if date_on_page not in ("未识别", date):
+                        _block(f"{sheet}：目录和费率页日期不一致")
+                    channel, issues = _extract_shangpai_channel(definition, mapped, sheet, date)
+                    if issues:
+                        raise ImportValidationError(issues)
+                    review.accept([channel])
+                    channels.append(channel)
+                except ImportValidationError as exc:
+                    review.fail(sheet,exc)
+                continue
             page_date = _extract_effective_date(rows)
             if page_date != "未识别" and page_date != date:
                 errors.append(f"{sheet}：目录日期 {date} 与费率页日期 {page_date} 不一致")
             channel, channel_errors = _extract_shangpai_channel(definition, rows, sheet, date)
             channels.append(channel)
             errors.extend(channel_errors)
-    if errors:
+    if review is not None:
+        for message in errors:
+            review.fail("商派目录",message)
+    elif errors:
         raise ImportValidationError(errors)
     return channels
 
 
 def parse_chc_workbook(content: bytes) -> list[dict[str, Any]]:
-    errors = []
-    try:
-        book = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
-        raise ImportValidationError(["文件不是有效的 .xlsx 工作簿"]) from exc
-    with book:
-        try:
-            paths = _sheet_paths(book)
-            shared = _load_shared_strings(book)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-            raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        missing = [
-            definition["fullName"]
-            for definition in CHC_CHANNEL_DEFINITIONS
-            if definition["fullName"] not in paths
-        ]
-        if missing:
-            raise ImportValidationError(["缺少工作表：" + "、".join(missing)])
-        channels = []
-        for definition in CHC_CHANNEL_DEFINITIONS:
-            rows = _read_sheet(book, shared, paths[definition["fullName"]])
-            channel, channel_errors = _extract_channel(definition, rows)
-            channels.append(channel)
-            errors.extend(channel_errors)
-    if errors:
-        raise ImportValidationError(errors)
-    return channels
+    return _strict_import(content, "云途CHC")
 
 
 def _wanbang_subchannel(
@@ -1122,7 +1107,7 @@ def _extract_wanbang_sheet(
         values.get(8, "").strip() == "重量段"
         and "RMB/KG" in values.get(9, "").upper()
         and "操作费" in values.get(10, "")
-        for _, values in rows[:10]
+        for _, values in rows[:40]
     )
     main_layout = layout in {"main", "us"} or expanded_header
     weight_col, price_col, fee_col = (8, 9, 10) if main_layout else (7, 8, 9)
@@ -1229,45 +1214,7 @@ def _extract_wanbang_sheet(
 
 
 def parse_wanbang_workbook(content: bytes) -> list[dict[str, Any]]:
-    try:
-        book = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
-        raise ImportValidationError(["文件不是有效的 .xlsx 工作簿"]) from exc
-    with book:
-        try:
-            paths = _sheet_paths(book)
-            shared = _load_shared_strings(book)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-            raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        missing = [name for name, *_ in WANBANG_SHEETS if name not in paths]
-        if missing:
-            raise ImportValidationError(["万邦缺少工作表：" + "、".join(missing)])
-        directory = _read_sheet(book, shared, paths["总目录"])
-        date_text = dict(directory).get(5, {}).get(2, "")
-        effective_date = _price_date(date_text, directory)
-        if effective_date == "未识别":
-            raise ImportValidationError(["万邦总目录 B5：请检查生效日期，支持 Excel 日期或年/月/日"])
-        channels = []
-        for definition in WANBANG_SHEETS:
-            rows = _read_sheet(book, shared, paths[definition[0]])
-            parsed = _extract_wanbang_sheet(definition, rows, effective_date)
-            expected_count = {"main": 2, "simple": 1, "us": 5}[definition[4]]
-            core_count = sum(c["key"] != f"{definition[1]}_uk_rm" for c in parsed)
-            if core_count != expected_count:
-                raise ImportValidationError([
-                    f"{definition[0]}：应有 {expected_count} 个基础计费产品，实际读取 {core_count} 个"
-                ])
-            channels.extend(parsed)
-    keys = [channel["key"] for channel in channels]
-    if len(keys) != len(set(keys)):
-        raise ImportValidationError(["万邦报价表出现重复渠道标识"])
-    for channel in channels:
-        australia = [rate for rate in channel["rates"] if rate["country"] == "澳大利亚"]
-        if australia and {rate["zone"] for rate in australia} != {
-            "1区", "2区", "3区", "4区"
-        }:
-            raise ImportValidationError([f"{channel['name']}：澳大利亚四区报价不完整"])
-    return channels
+    return _strict_import(content, "万邦")
 
 
 def _one_effective_dates(
@@ -1286,7 +1233,7 @@ def _validate_one_header(
     definition: dict[str, Any],
     rows: list[tuple[int, dict[int, str]]],
 ) -> list[str]:
-    header = dict(rows).get(7, {})
+    header = dict(rows).get(getattr(rows,"header_at",7), {})
     if definition.get("defaultCountry"):
         required = {2: "对接代码", 3: "重量", 4: "运费", 5: "处理费"}
     else:
@@ -1313,7 +1260,7 @@ def _extract_one_australia_channel(
     effective_dates: dict[str, str],
 ) -> tuple[dict[str, Any], list[str]]:
     errors = []
-    header = dict(rows).get(7, {})
+    header = dict(rows).get(getattr(rows,"header_at",7), {})
     required = {2: "对接代码", 3: "国家", 4: "分区", 5: "重量", 6: "运费", 7: "挂号费"}
     for column, expected in required.items():
         if expected not in header.get(column, ""):
@@ -1383,6 +1330,8 @@ def _extract_one_australia_channel(
         if weight_text and numeric_price_fee and not weight_match:
             suspicious_rows.append(source_row)
             continue
+        if weight_match and not numeric_price_fee:
+            errors.append(f"第{source_row}行公斤费率不完整")
         if not current_zone or not weight_match or not numeric_price_fee:
             continue
         raw_rates.append(
@@ -1420,6 +1369,8 @@ def _extract_one_australia_channel(
         previous_max = None
         for item in sorted_group:
             raw_min = item.pop("rawMinKg")
+            if previous_max is not None and raw_min < previous_max - 1e-9:
+                errors.append(f"第{item['sourceRow']}行原始重量段重叠，请检查原价表")
             min_kg = raw_min if previous_max is None else previous_max
             max_kg = item["maxKg"]
             if max_kg <= min_kg:
@@ -1532,6 +1483,8 @@ def _extract_one_channel(
         if weight_text and numeric_price_fee and not weight_match:
             suspicious_rows.append(source_row)
             continue
+        if weight_match and not numeric_price_fee:
+            errors.append(f"第{source_row}行公斤费率不完整")
         if not current_country or not weight_match or not numeric_price_fee:
             continue
         raw_rates.append(
@@ -1576,6 +1529,8 @@ def _extract_one_channel(
         previous_max = None
         for item in sorted_group:
             raw_min = item.pop("rawMinKg")
+            if previous_max is not None and raw_min < previous_max - 1e-9:
+                errors.append(f"第{item['sourceRow']}行原始重量段重叠，请检查原价表")
             min_kg = raw_min if previous_max is None else previous_max
             max_kg = item["maxKg"]
             if max_kg <= min_kg:
@@ -1621,48 +1576,11 @@ def _extract_one_channel(
 
 
 def parse_one_workbook(content: bytes) -> list[dict[str, Any]]:
-    errors = []
-    try:
-        book = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
-        raise ImportValidationError(["文件不是有效的 .xlsx 工作簿"]) from exc
-    with book:
-        try:
-            paths = _sheet_paths(book)
-            shared = _load_shared_strings(book)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-            raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        required_sheets = {
-            "目录",
-            *(definition["sheetName"] for definition in ONE_CHANNEL_DEFINITIONS),
-        }
-        missing = sorted(required_sheets - paths.keys())
-        if missing:
-            raise ImportValidationError(["缺少工作表：" + "、".join(missing)])
-        effective_dates = _one_effective_dates(
-            _read_sheet(book, shared, paths["目录"])
-        )
-        rows_by_sheet = {
-            sheet_name: _read_sheet(book, shared, paths[sheet_name])
-            for sheet_name in required_sheets
-            if sheet_name != "目录"
-        }
-        channels = []
-        for definition in ONE_CHANNEL_DEFINITIONS:
-            channel, channel_errors = _extract_one_channel(
-                definition,
-                rows_by_sheet[definition["sheetName"]],
-                effective_dates,
-            )
-            channels.append(channel)
-            errors.extend(channel_errors)
-    if errors:
-        raise ImportValidationError(errors)
-    return channels
+    return _strict_import(content, "壹号")
 
 
 def _yuanpeng_directory_metadata(
-    rows: list[tuple[int, dict[int, str]]],
+    rows: list[tuple[int, dict[int, str]]], review=None,
 ) -> dict[str, dict[str, str]]:
     # Match headings, not absolute C/D/F positions. Only map configured services.
     headings = {
@@ -1670,12 +1588,15 @@ def _yuanpeng_directory_metadata(
         2: ("生效日期", "生效时间", "价格生效日期", "价格生效时间"),
         3: ("参考时效(工作日)", "参考时效", "时效(工作日)", "时效", "参考时效(天)"),
     }
-    for header_row, values in rows:
-        columns = _catalog_columns(values, headings)
-        if {1, 2}.issubset(columns):
-            break
+    if review is not None:
+        header_row,columns = review.columns("目录",rows,{1:"product",2:"date",3:"time"})
     else:
-        raise ImportValidationError(["远朋目录：需要唯一的渠道名称和生效日期列，请检查表头"])
+        for header_row, values in rows:
+            columns = _catalog_columns(values, headings)
+            if {1, 2}.issubset(columns):
+                break
+        else:
+            raise ImportValidationError(["远朋目录：需要唯一的渠道名称和生效日期列，请检查表头"])
     targets = {}
     for definition in YUANPENG_CHANNEL_DEFINITIONS:
         for key in (definition["fullName"], definition.get("dateLookup")):
@@ -1691,11 +1612,20 @@ def _yuanpeng_directory_metadata(
         raw = values.get(columns[2], "")
         date = _price_date(raw, rows)
         if date == "未识别":
-            errors.append(f"第{row}行 {name}（{raw[:24] or '空白'}）")
+            if review is not None:
+                review.fail("目录", f"第{row}行 {name} 生效日期无效")
+                metadata[name] = {"effectiveDate":"未识别"}
+            else:
+                errors.append(f"第{row}行 {name}（{raw[:24] or '空白'}）")
             continue
         item = {"effectiveDate": date, "transitTime": values.get(columns.get(3), "").strip()}
         if name in metadata and metadata[name] != item:
-            raise ImportValidationError([f"远朋目录第{row}行：{name} 重复且日期或时效不一致"])
+            message = f"远朋目录第{row}行：{name} 重复且日期或时效不一致"
+            if review is None:
+                raise ImportValidationError([message])
+            review.fail("目录",message)
+            metadata[name]={"effectiveDate":"未识别"}
+            continue
         metadata[name] = item
     if errors:
         raise ImportValidationError([
@@ -1728,7 +1658,7 @@ def _yuanpeng_minimum_weight(
 def _validate_yuanpeng_header(
     definition: dict[str, Any], rows: list[tuple[int, dict[int, str]]]
 ) -> list[str]:
-    header = dict(rows).get(3, {})
+    header = dict(rows).get(getattr(rows,"header_at",3), {})
     required = {2: "国家", 3: "限重", 4: "运费", 5: "挂号费"}
     errors = []
     for column, expected in required.items():
@@ -1839,6 +1769,8 @@ def _extract_yuanpeng_channel(
         previous_max = None
         for item in sorted_group:
             raw_min = item.pop("rawMinKg")
+            if previous_max is not None and raw_min < previous_max - 1e-9:
+                errors.append(f"第{item['sourceRow']}行原始重量段重叠，请检查原价表")
             min_kg = raw_min if previous_max is None else previous_max
             max_kg = item["maxKg"]
             if max_kg <= min_kg:
@@ -1879,51 +1811,14 @@ def _extract_yuanpeng_channel(
 
 
 def parse_yuanpeng_workbook(content: bytes) -> list[dict[str, Any]]:
-    errors = []
-    try:
-        book = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
-        raise ImportValidationError(["文件不是有效的 .xlsx 工作簿"]) from exc
-    with book:
-        try:
-            paths = _sheet_paths(book)
-            shared = _load_shared_strings(book)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-            raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        required_sheets = {
-            "目录",
-            *(definition["sheetName"] for definition in YUANPENG_CHANNEL_DEFINITIONS),
-        }
-        missing = sorted(required_sheets - paths.keys())
-        if missing:
-            raise ImportValidationError(["缺少工作表：" + "、".join(missing)])
-        directory_metadata = _yuanpeng_directory_metadata(
-            _read_sheet(book, shared, paths["目录"])
-        )
-        rows_by_sheet = {
-            sheet_name: _read_sheet(book, shared, paths[sheet_name])
-            for sheet_name in required_sheets
-            if sheet_name != "目录"
-        }
-        channels = []
-        for definition in YUANPENG_CHANNEL_DEFINITIONS:
-            channel, channel_errors = _extract_yuanpeng_channel(
-                definition,
-                rows_by_sheet[definition["sheetName"]],
-                directory_metadata,
-            )
-            channels.append(channel)
-            errors.extend(channel_errors)
-    if errors:
-        raise ImportValidationError(errors)
-    return channels
+    return _strict_import(content, "远朋")
 
 
 def _yanwen_effective_date(
     rows: list[tuple[int, dict[int, str]]],
 ) -> str:
     for source_row, values in rows:
-        if source_row > 4:
+        if source_row >= getattr(rows, "header_at", 16):
             break
         for value in values.values():
             date = _price_date(value, rows, serial=False)
@@ -2038,7 +1933,7 @@ def _extract_yanwen_channel(
             active_schema = header_schema
             recognized_headers += 1
             continue
-        if source_row < 5 or not active_schema:
+        if not active_schema:
             continue
         country_text = values.get(active_schema["country"], "").strip()
         weight_text = values.get(active_schema["weight"], "").strip()
@@ -2068,6 +1963,8 @@ def _extract_yanwen_channel(
             if numeric_rate and not weight_match:
                 suspicious_rows.append(source_row)
                 continue
+            if weight_match and not numeric_rate:
+                errors.append(f"第{source_row}行公斤费率不完整")
             if not weight_match or not numeric_rate:
                 continue
             raw_rates.append(
@@ -2111,6 +2008,8 @@ def _extract_yanwen_channel(
         if numeric_step_rate and not weight_match:
             suspicious_rows.append(source_row)
             continue
+        if weight_match and not numeric_step_rate:
+            errors.append(f"第{source_row}行首续重价格不完整")
         if not weight_match or not numeric_step_rate:
             continue
         if first_weight <= 0 or continued_weight <= 0:
@@ -2163,6 +2062,8 @@ def _extract_yanwen_channel(
         previous_max = None
         for item in sorted_group:
             raw_min = item.pop("rawMinKg")
+            if previous_max is not None and raw_min < previous_max - 1e-9:
+                errors.append(f"第{item['sourceRow']}行原始重量段重叠，请检查原价表")
             min_kg = raw_min if previous_max is None else previous_max
             max_kg = item["maxKg"]
             if max_kg <= min_kg:
@@ -2206,47 +2107,7 @@ def _extract_yanwen_channel(
 
 
 def parse_yanwen_workbook(content: bytes) -> list[dict[str, Any]]:
-    errors = []
-    try:
-        book = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
-        raise ImportValidationError(["文件不是有效的 .xlsx 工作簿"]) from exc
-    with book:
-        try:
-            paths = _sheet_paths(book)
-            shared = _load_shared_strings(book)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-            raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        resolved_sheets = {}
-        missing = []
-        for definition in YANWEN_CHANNEL_DEFINITIONS:
-            candidates = [
-                definition["sheetName"],
-                *definition.get("sheetAliases", []),
-            ]
-            resolved = next((name for name in candidates if name in paths), "")
-            if resolved:
-                resolved_sheets[definition["key"]] = resolved
-            else:
-                missing.append("/".join(candidates))
-        if missing:
-            raise ImportValidationError(["缺少工作表：" + "、".join(missing)])
-        channels = []
-        for definition in YANWEN_CHANNEL_DEFINITIONS:
-            resolved_name = resolved_sheets[definition["key"]]
-            resolved_definition = {
-                **definition,
-                "resolvedSheetName": resolved_name,
-            }
-            rows = _read_sheet(book, shared, paths[resolved_name])
-            channel, channel_errors = _extract_yanwen_channel(
-                resolved_definition, rows
-            )
-            channels.append(channel)
-            errors.extend(channel_errors)
-    if errors:
-        raise ImportValidationError(errors)
-    return channels
+    return _strict_import(content, "燕文")
 
 
 def _parse_ubi_date(value: str, rows=()) -> str:
@@ -2258,11 +2119,12 @@ def _validate_ubi_main_header(
 ) -> list[str]:
     row_map = dict(rows)
     errors = []
-    if row_map.get(2, {}).get(2, "").strip() != "大陆":
+    h = getattr(rows,"header_at",3)
+    if row_map.get(h-1, {}).get(2, "").strip() != "大陆":
         errors.append(f"{definition['name']}：第2行未识别为大陆价格表")
-    if row_map.get(2, {}).get(7, "").strip() != "上门揽收":
+    if row_map.get(h-1, {}).get(7, "").strip() != "上门揽收":
         errors.append(f"{definition['name']}：第2行未识别到上门揽收价格")
-    header = row_map.get(3, {})
+    header = row_map.get(h, {})
     required = {5: "公斤", 7: "操作费", 8: "每公斤"}
     for column, expected in required.items():
         if expected not in header.get(column, ""):
@@ -2297,9 +2159,9 @@ def _extract_ubi_australia_channel(
     effective_date = "未识别"
     for source_row, values in rows:
         origin = values.get(2, "").strip()
-        if source_row > 3 and origin in {"香港", "备注"}:
+        if source_row > getattr(rows,"header_at",3) and origin in {"香港", "备注"}:
             break
-        if source_row <= 3:
+        if source_row <= getattr(rows,"header_at",3):
             continue
         if values.get(4, "").strip():
             current_zone = zone_aliases.get(
@@ -2347,6 +2209,8 @@ def _extract_ubi_australia_channel(
         previous_max = None
         for item in sorted(group, key=lambda rate: (rate["rawMinKg"], rate["maxKg"])):
             raw_min = item.pop("rawMinKg")
+            if previous_max is not None and raw_min < previous_max - 1e-9:
+                errors.append(f"第{item['sourceRow']}行原始重量段重叠，请检查原价表")
             min_kg = raw_min if previous_max is None else previous_max
             max_kg = float(item["maxKg"])
             if max_kg <= min_kg:
@@ -2431,43 +2295,7 @@ def _extract_ubi_country_channel(
 
 
 def parse_ubi_main_workbook(content: bytes) -> list[dict[str, Any]]:
-    errors = []
-    try:
-        book = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
-        raise ImportValidationError(["文件不是有效的 .xlsx 工作簿"]) from exc
-    with book:
-        try:
-            paths = _sheet_paths(book)
-            shared = _load_shared_strings(book)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-            raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        required_sheets = {
-            definition["sheetName"] for definition in UBI_MAIN_CHANNEL_DEFINITIONS
-        }
-        missing = sorted(required_sheets - paths.keys())
-        if missing:
-            raise ImportValidationError(["缺少工作表：" + "、".join(missing)])
-        channels = []
-        rows_by_sheet = {
-            sheet_name: _read_sheet(book, shared, paths[sheet_name])
-            for sheet_name in required_sheets
-        }
-        for definition in UBI_MAIN_CHANNEL_DEFINITIONS:
-            rows = rows_by_sheet[definition["sheetName"]]
-            if definition["layout"] == "australia":
-                channel, channel_errors = _extract_ubi_australia_channel(
-                    definition, rows
-                )
-            else:
-                channel, channel_errors = _extract_ubi_country_channel(
-                    definition, rows
-                )
-            channels.append(channel)
-            errors.extend(channel_errors)
-    if errors:
-        raise ImportValidationError(errors)
-    return channels
+    return _strict_import(content, "UBI")
 
 
 def _extract_ubi_canada_channel(
@@ -2477,11 +2305,12 @@ def _extract_ubi_canada_channel(
 ) -> tuple[dict[str, Any], list[str]]:
     row_map = dict(rows)
     errors = []
-    if row_map.get(3, {}).get(2, "").strip() != "大陆":
+    h = getattr(rows,"header_at",4)
+    if row_map.get(h-1, {}).get(2, "").strip() != "大陆":
         errors.append(f"{definition['name']}：第3行未识别为大陆价格表")
-    if row_map.get(3, {}).get(4, "").strip() != "上门揽收":
+    if row_map.get(h-1, {}).get(4, "").strip() != "上门揽收":
         errors.append(f"{definition['name']}：第3行未识别到上门揽收价格")
-    header = row_map.get(4, {})
+    header = row_map.get(h, {})
     required = {2: "From", 3: "To", 4: "Per Item", 5: "Per Kg"}
     for column, expected in required.items():
         if expected not in header.get(column, ""):
@@ -2491,7 +2320,7 @@ def _extract_ubi_canada_channel(
 
     raw_rates = []
     for source_row, values in rows:
-        if source_row <= 4:
+        if source_row <= h:
             continue
         try:
             raw_min = float(values.get(2, "").strip())
@@ -2559,49 +2388,7 @@ def _extract_ubi_canada_channel(
 
 
 def parse_ubi_canada_workbook(content: bytes) -> list[dict[str, Any]]:
-    errors = []
-    try:
-        book = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
-        raise ImportValidationError(["文件不是有效的 .xlsx 工作簿"]) from exc
-    with book:
-        try:
-            paths = _sheet_paths(book)
-            shared = _load_shared_strings(book)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-            raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
-        required_sheets = {
-            definition["sheetName"] for definition in UBI_CANADA_CHANNEL_DEFINITIONS
-        }
-        missing = sorted(required_sheets - paths.keys())
-        if missing:
-            raise ImportValidationError(["缺少工作表：" + "、".join(missing)])
-        directory_name = next(
-            (name for name in paths if name.strip() == "目录"), ""
-        )
-        if not directory_name:
-            raise ImportValidationError(["缺少工作表：目录"])
-        directory_rows = _read_sheet(book, shared, paths[directory_name])
-        effective_date = next(
-            (
-                parsed
-                for _, values in directory_rows
-                for parsed in [_parse_ubi_date(values.get(7, ""), directory_rows)]
-                if parsed != "未识别"
-            ),
-            "未识别",
-        )
-        channels = []
-        for definition in UBI_CANADA_CHANNEL_DEFINITIONS:
-            rows = _read_sheet(book, shared, paths[definition["sheetName"]])
-            channel, channel_errors = _extract_ubi_canada_channel(
-                definition, rows, effective_date
-            )
-            channels.append(channel)
-            errors.extend(channel_errors)
-    if errors:
-        raise ImportValidationError(errors)
-    return channels
+    return _strict_import(content, "UBI加拿大")
 
 
 def _sheet_identity(name: str) -> str:
@@ -2676,21 +2463,520 @@ def _identify_schema(paths):
     return None, ""
 
 
-def parse_price_workbook(content: bytes) -> list[dict[str, Any]]:
-    try:
-        with zipfile.ZipFile(io.BytesIO(content)) as book:
-            paths = _sheet_paths(book)
-    except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-        raise ImportValidationError(["无法读取 Excel 工作簿结构，请使用完整的 .xlsx 原表"]) from exc
+# Shared adapter: resolve tariff semantics first, then feed the existing
+# carrier-specific billing and zone logic. No rates come from mapper options.
+_NAMES = {
+    "country": "国家/地区|国家|目的国家/地区|国家或地区|目的国|目的地|目的国家|目的地国家|国家名称|寄达国家|Country",
+    "time": "参考时效|时效|预计时效|运输时效|参考时效(工作日)|参考时效(天)|时效(工作日)|派送时效|全程时效|参考时效(自然日)",
+    "zone": "分区|区域|区|邮编分区|分区代码|CountryCode",
+    "weight": "重量段(KG)|重量(KG)|重量区间(KG)|重量范围(KG)|计费重量(KG)|重量档(KG)|重量档位(KG)|限重(KG)|重量段|重量区间|重量|限重|重量段(公斤)|重量(公斤)",
+    "step": "进位制(KG)|计费进位(KG)|进位(KG)|进位制",
+    "minimum": "最低计费重(KG)|最低计费重量(KG)|最小计费重量(KG)|起重(KG)|最低计费重",
+    "price": "运费(RMB/KG)|公斤运费(RMB/KG)|公斤重(RMB/KG)|每公斤|每公斤运费|运费|公斤价|公斤单价|运费单价(RMB/KG)|运费(RMB)|运费(元)|公斤运费|运费/KG|运费(元/公斤)|Per Kg",
+    "fee": "挂号费(RMB/票)|操作费(RMB/票)|处理费(RMB/票)|挂号费|操作费|处理费|操作费(每件)|处理费(RMB)|挂号费(RMB)|每票费用|每票操作费|Per Item",
+    "code": "产品代码|渠道代码|对接代码|渠道编码|产品编号",
+    "product": "产品名称|渠道名称|线路名称|产品名|渠道名",
+    "note": "备注|说明|注意事项|备注说明",
+    "low": "From (kg)|公斤|最低重量(KG)|起始重量(KG)|重量下限(KG)",
+    "high": "To (kg)|最高重量(KG)|截止重量(KG)|重量上限(KG)",
+    "date": "生效日期|生效时间|价格生效日期|价格生效时间|报价生效日期",
+    "first": "首重|首重(KG)", "firstPrice": "首重价格|首重价格(元)|首重价格(RMB)",
+    "next": "续重|续重(KG)", "nextPrice": "续重价格|续重价格(RMB)|续重价格(元)",
+}
+_YT = {2:"country",3:"time",4:"zone",5:"weight",6:"step",7:"minimum",8:"price",9:"fee"}
+_WB = {2:"country",3:"product",4:"code",5:"time",8:"weight",9:"price",10:"fee",11:"note"}
+_WB_SMALL = {2:"country",3:"time",4:"code",7:"weight",8:"price",9:"fee",10:"note"}
+_YW = {3:"country",4:"zone",5:"time",7:"weight",8:"minimum",9:"price",11:"fee"}
+_YW_STEP = {3:"country",4:"zone",5:"time",7:"weight",8:"first",9:"firstPrice",10:"next",11:"nextPrice",12:"fee"}
+_UBI = {2:"country",4:"zone",5:"low",6:"high",7:"fee",8:"price",11:"time",12:"date"}
+_CA = {2:"low",3:"high",4:"fee",5:"price"}
+_ONE_AU = {2:"code",3:"country",4:"zone",5:"weight",6:"price",7:"fee",8:"time"}
+_ONE = {2:"code",3:"country",4:"weight",5:"price",6:"fee",8:"time"}
+_ONE_US = {2:"code",3:"weight",4:"price",5:"fee",7:"time"}
+_YP = {2:"country",3:"weight",4:"price",5:"fee",6:"time"}
+
+
+def _label(text):
+    return (_catalog_text(text).replace("、","/").replace("CNY","RMB").replace("元","RMB")
+            .replace("公斤)","KG)").replace("/PCS", "/票").replace("/件", "/票")
+            .replace("人民币","RMB").replace("千克","KG").rstrip(":"))
+
+
+_LABELS = {k: {_label(v) for v in names.split("|")} for k, names in _NAMES.items()}
+
+
+def _col_letters(col):
+    result = ""
+    while col:
+        col, i = divmod(col - 1, 26)
+        result = chr(i + 65) + result
+    return result
+
+
+def _block(reason):
+    raise ImportValidationError([reason])
+
+
+def _resolve_fields(values, spec, parent, sheet):
+    labels = {k:_label(v) for k,v in values.items()}
+    picks = {}
+    for slot, kind in spec.items():
+        choices = [k for k,v in labels.items() if v in _LABELS[kind]]
+        if kind == "weight" and sheet == "广州E邮宝特货":
+            # Known vendor misprint: original table uses 0≤W≤2 for a 2 kg parcel.
+            choices += [k for k,v in labels.items() if v == "限重(G)"]
+        if spec in (_UBI, _CA) and kind in ("price","fee"):
+            pickup = [k for k,v in parent.items() if _label(v)=="上门揽收"]
+            choices = [k for k in choices if len(pickup)==1 and k in (pickup[0],pickup[0]+1)]
+        if len(choices)==1:
+            picks[slot] = choices[0]
+    if spec == _UBI and 5 in picks and labels.get(picks[5])=="公斤" and not labels.get(picks[5]+1):
+        picks.setdefault(6, picks[5]+1)
+    return picks
+
+
+class _ImportReview:
+    def __init__(self, options):
+        self.options = options or {}
+        self.layouts = {}
+        self.problems = []
+        self.accepted = []
+        self.cache = {}
+        self.sheet_choices = []
+        self.manual = []
+        self.notices = []
+
+    def columns(self, sheet, rows, spec, *, section="", at=None):
+        ident = sheet + section
+        if ident in self.cache:
+            return self.cache[ident]
+        settings = self.options.get("fields", {}).get(ident,{})
+        row_map = dict(rows)
+        candidates = [(i,r) for i,r in rows[:40] if len(r)>=2]
+        if at is not None:
+            candidates = [(at, row_map[at])]
+        if not candidates:
+            _block(f"{sheet}：没有找到可用表头")
+        def detect(i,r):
+            return _resolve_fields(r, spec, row_map.get(i-1,{}), sheet)
+        header, values = max(candidates, key=lambda it:len(detect(*it)))
+        if settings.get("row"):
+            header = int(settings["row"])
+            if header not in dict(candidates):
+                _block(f"{sheet}：请选择有效表头行")
+            values = row_map[header]
+        parent = row_map.get(header-1,{})
+        auto = detect(header,values)
+        picks = dict(auto)
+        available = set(values)
+        for i,r in rows:
+            if header<i<=header+4:
+                available.update(r)
+        available = sorted(k for k in available if k<=256)
+        choices = []
+        for k in available:
+            example = next((r[k] for i,r in rows if header<i<=header+5 and k in r), "")
+            choices.append([k, _col_letters(k)+" · "+(values.get(k,"")[:48] or "无标题")+"  例 "+example[:26]])
+        for slot,kind in spec.items():
+            override = settings.get("columns",{}).get(kind)
+            if override:
+                picks[slot] = int(override)
+        layout = {"id":ident,"sheet":sheet,"row":header,"choices":choices,
+                  "fields":[[kind,_NAMES[kind].split("|")[0],picks.get(slot,0)] for slot,kind in spec.items()]}
+        # Let users move the header even if an unfamiliar label defeated detection.
+        layout["rows"] = [[i," / ".join(str(v)[:12] for v in list(r.values())[:5])[:68]]
+                          for i,r in candidates]
+        self.layouts[ident]=layout
+        missing = [_NAMES[kind].split("|")[0] for slot,kind in spec.items() if slot not in picks]
+        if missing:
+            layout["issue"] = "请匹配："+"、".join(missing)
+            _block(f"{sheet} 第{header}行："+layout["issue"])
+        if len(set(picks.values())) != len(picks) or not set(picks.values()).issubset(available):
+            layout["issue"]="所选列重复或不存在"
+            _block(f"{sheet}：所选列重复或不存在")
+        for slot,k in picks.items():
+            kind = spec[slot]
+            value = _label(values.get(k,""))
+            if kind in ("weight","low","high","minimum","step","first","next"):
+                if re.search(r"[(\[/](G|克|LB|磅|OZ)[)\]]?$",value) and not (
+                        sheet=="广州E邮宝特货" and value=="限重(G)"):
+                    _block(f"{sheet}：{_col_letters(k)}列不是千克，请先核对重量单位")
+            if kind in ("price","fee","firstPrice","nextPrice") and re.search(r"USD|EUR|美元|欧元|美元|HKD|美RMB|欧RMB|[$€]|/100G|/克|/G\)",value):
+                _block(f"{sheet}：{_col_letters(k)}列不是要求的人民币计费单位")
+            if any(value in _LABELS[other] for other in set(spec.values())-{kind}) and value not in _LABELS[kind]:
+                _block(f"{sheet}：{_col_letters(k)}列表头与所选字段冲突")
+        if spec in (_UBI,_CA):
+            start = picks[7 if spec==_UBI else 4]
+            if (_label(parent.get(start,""))!="上门揽收" or "大陆" not in map(_label,parent.values())
+                    or picks[8 if spec==_UBI else 5]!=start+1):
+                _block(f"{sheet}：未确认大陆上门揽收费用列，不能使用自送货价格")
+        if settings:
+            self.manual.append(ident)
+        self.cache[ident] = header,picks
+        return header,picks
+
+    def fail(self, sheet, error):
+        reason = "；".join(error.errors[:3]) if isinstance(error,ImportValidationError) else str(error)
+        self.problems.append({"sheet":sheet,"reason":reason[:400]})
+        for item in self.layouts.values():
+            if item["sheet"] == sheet:
+                item.setdefault("issue",reason[:150])
+
+    def accept(self, channels):
+        for channel in channels:
+            if not channel.get("rates") or channel.get("effectiveDate") in ("未识别","",None):
+                _block(channel["name"]+"：缺少费率或生效日期")
+            groups = defaultdict(list)
+            for rate in channel["rates"]:
+                lo,hi = rate["minKg"],rate["maxKg"]
+                amounts = [rate.get(k,0) for k in ("pricePerKg","registrationFee","incrementKg",
+                                                    "minimumWeightKg","firstWeightFee","continuationFee")]
+                if (not rate["country"] or not 0<=lo<hi or not math.isfinite(hi)
+                        or any(not math.isfinite(v) or v<0 for v in amounts)):
+                    _block(f"{channel['name']} 第{rate['sourceRow']}行：费率、国家或重量范围异常")
+                groups[(rate["country"],rate.get("zone",""))].append((lo,hi,rate["sourceRow"]))
+            for (country,zone),tiers in groups.items():
+                tiers.sort()
+                for a,b in zip(tiers,tiers[1:]):
+                    if b[0]<a[1]-1e-9:
+                        _block(f"{channel['name']} {country}{zone} 第{a[2]}、{b[2]}行重量档重叠")
+        self.accepted.extend(channels)
+
+
+class _TariffRows(list):
+    pass
+
+
+def _adapt(sheet, rows, spec, review):
+    header, mapping = review.columns(sheet, rows, spec)
+    result = _TariffRows()
+    result.date1904 = getattr(rows, "date1904", False)
+    result.header_at = header
+    titles = {k:_NAMES[v].split("|")[0] for k,v in spec.items()}
+    if spec in (_WB,_WB_SMALL):
+        titles.update({(8 if spec==_WB else 7):"重量段",(10 if spec==_WB else 9):"操作费"})
+    elif spec == _YP or spec == _YP_SHORT:
+        titles[3]="限重"
+    elif spec in (_ONE,_ONE_US,_ONE_AU):
+        titles[2]="对接代码"
+        if spec!=_ONE_AU:
+            titles[5 if spec==_ONE_US else 6]="处理费"
+    elif spec == _UBI:
+        titles.update({5:"公斤",7:"操作费",8:"每公斤"})
+    elif spec == _CA:
+        titles.update({4:"Per Item",5:"Per Kg"})
+    for i, original in rows:
+        if i<header:
+            if spec in (_UBI,_CA) and i==header-1:
+                result.append((i,{2:"大陆",7 if spec==_UBI else 4:"上门揽收"}))
+            elif spec == _YT:
+                result.append((i,original))
+            continue
+        if i==header:
+            result.append((i,titles))
+            continue
+        r = {k: original[col] for k,col in mapping.items() if col in original}
+        if spec==_YT and r.get(5):
+            r[5]=_catalog_text(r[5]).replace("=<","≤").replace("<=","≤")
+        if spec in (_YT,_YP,_YP_SHORT):
+            w,p,q = (5,8,9) if spec==_YT else (3,4,5)
+            if not r.get(w,"").strip() and all(re.fullmatch(r"[0-9.]+",r.get(c,"").strip()) for c in (p,q)):
+                _block(f"{sheet} 第{i}行：有价格但缺少重量段")
+            if (WEIGHT_RE if spec==_YT else ONE_WEIGHT_RE).match(r.get(w,"")):
+                try:
+                    if not all(math.isfinite(float(r[col])) and float(r[col])>=0 for col in (p,q)):
+                        raise ValueError
+                except (ValueError,KeyError):
+                    _block(f"{sheet} 第{i}行：重量段存在，但运费或挂号费缺失或无效")
+                if spec==_YT and not r.get(2,"").strip():
+                    _block(f"{sheet} 第{i}行：费率没有对应国家")
+        if spec in (_WB,_WB_SMALL):
+            w,p = (8,9) if spec==_WB else (7,8)
+            if "试算" in r.get(p,"") or r.get(2,"").strip().startswith("注意事项"):
+                break
+            if r.get(w) and re.match(r"^\s*\d",r[w]) and not WANBANG_WEIGHT_RE.match(r[w]) and r.get(p):
+                _block(f"{sheet} 第{i}行：重量段无法识别")
+        if spec==_CA or (spec==_UBI and ('澳大利亚' in sheet or r.get(2)=='新西兰')):
+            lo,hi,p,q = (5,6,7,8) if spec==_UBI else (2,3,4,5)
+            if re.fullmatch(r"[0-9.]+",r.get(lo,"").strip()) and any(r.get(k) for k in (hi,p,q)):
+                try:
+                    if not all(math.isfinite(float(r[k])) and float(r[k])>=0 for k in (lo,hi,p,q)):
+                        raise ValueError
+                except (KeyError,ValueError):
+                    _block(f"{sheet} 第{i}行：重量或上门揽收费无效")
+        result.append((i,r))
+    return result
+
+
+_YP_SHORT = {k:v for k,v in _YP.items() if k!=6}
+
+
+def _yanwen_sections(sheet, rows, review):
+    # A single Yanwen sheet may switch between step and per-kg billing.
+    result = _TariffRows()
+    result.date1904 = rows.date1904
+    mapping = None
+    for i,r in rows:
+        labels = {_label(v) for v in r.values()}
+        if ((labels & _LABELS["weight"] and labels & (_LABELS["price"]|_LABELS["first"]|_LABELS["country"]))
+                or (labels & _LABELS["country"] and labels & _LABELS["fee"] and len(r)>=5)):
+            spec = _YW_STEP if labels & (_LABELS["first"]|_LABELS["nextPrice"]) else _YW
+            _, mapping = review.columns(sheet,rows,spec,section="@"+str(i),at=i)
+            fields = {k:_NAMES[v].split("|")[0] for k,v in spec.items()}
+            fields.update({3:"国家",4:"分区",5:"参考时效",7:"重量段(KG)"})
+            if spec==_YW_STEP:
+                fields[12]="处理费"
+            if spec==_YW:
+                fields.update({8:"最小计费重量(KG)",9:"公斤运费",11:"处理费"})
+            result.append((i, fields))
+        elif mapping:
+            result.append((i,{k:r[c] for k,c in mapping.items() if c in r}))
+        else:
+            result.append((i,r))
+    if not mapping:
+        header,cols=review.columns(sheet,rows,_YW)
+        result = _TariffRows((i,r) for i,r in rows if i<header)
+        result.append((header,{3:"国家",4:"分区",5:"参考时效",7:"重量段",8:"最小计费重量",9:"公斤运费",11:"处理费"}))
+        result.extend((i,{k:r[c] for k,c in cols.items() if c in r}) for i,r in rows if i>header)
+    return result
+
+
+def _pick_carrier(paths, requested):
     parser, hint = _identify_schema(paths)
+    schemas = _carrier_schemas()
     if parser:
-        return parser(content)
-    # Shangpai has a variable catalogue and is identified by product codes.
-    shangpai = parse_shangpai_workbook(content, allow_unrecognized=True)
-    if shangpai:
-        return shangpai
-    raise ImportValidationError([hint or "无法识别物流公司，请检查是否为完整原表。前几张工作表："
-                                 + "、".join(list(paths)[:5])])
+        return next(name for name,fn,_ in schemas if fn==parser)
+    if requested and requested in [s[0] for s in schemas]:
+        return requested
+    matches = [(sum(any(v in paths and v not in ("目录","总目录") for v in g) for g in groups),
+                len(groups),name) for name,_,groups in schemas]
+    plausible = [name for n,total,name in matches if n>=1 and 2*n>=total-1 and (n>=2 or total<=3)]
+    if len(plausible)==1:
+        return plausible[0]
+    return ""
+
+
+def _directory_date(rows):
+    for _,r in rows[:16]:
+        for k,v in r.items():
+            if "生效" in v:
+                parsed=_price_date(v,rows)
+                if parsed=="未识别" and _label(v) in _LABELS["date"]:
+                    parsed=_price_date(r.get(k+1),rows)
+                if parsed!="未识别":
+                    return parsed
+    _block("总目录：找不到有效生效日期，请核对原件")
+
+
+def _review_book(content, review):
+    with zipfile.ZipFile(io.BytesIO(content)) as book:
+        paths,shared = _sheet_paths(book),_load_shared_strings(book)
+        company=_pick_carrier(paths,review.options.get("carrier"))
+        if not company:
+            found = parse_shangpai_workbook(content, allow_unrecognized=True, review=review)
+            if found or review.problems:
+                return "云途商派"
+            review.problems.append({"sheet":"工作簿","reason":"未匹配标准目录，请选择物流商后再匹配工作表。"})
+            return ""
+        _,_,groups=next(s for s in _carrier_schemas() if s[0]==company)
+        expected={v for g in groups for v in g}
+        available = [n for n in paths if n not in expected]
+        remaps = review.options.get("sheets",{})
+        taken = set()
+        for group in groups:
+            if not any(n in paths for n in group):
+                name=group[0]
+                review.sheet_choices.append({"name":name,"options":available})
+                source=remaps.get(name)
+                if source:
+                    if source not in available or source in taken:
+                        _block(f"{name}：工作表不可重复分配")
+                    paths[name]=paths[source]
+                    taken.add(source)
+                    review.manual.append(name)
+        cache={}
+        def read(sheet):
+            if sheet not in paths:
+                _block(f"缺少工作表「{sheet}」，请匹配对应页或保留旧价")
+            if sheet not in cache:
+                cache[sheet]=_read_sheet(book,shared,paths[sheet])
+            return cache[sheet]
+        common=None
+        try:
+            if company=="万邦":
+                common=_directory_date(read("总目录"))
+            elif company=="远朋":
+                common=_yuanpeng_directory_metadata(read("目录"),review)
+            elif company=="UBI加拿大":
+                directory=read("目录")
+                h,c=review.columns("目录", directory, {7:"date"})
+                common=next((v for i,r in directory if i>h and
+                             (v:=_price_date(r.get(c[7]),directory))!="未识别"),"未识别")
+            elif company=="壹号":
+                directory=read("目录")
+                header=next(((i,r) for i,r in directory[:20] if any(_label(v) in _LABELS["date"] for v in r.values())),None)
+                common=_one_effective_dates(directory)
+                if header:
+                    h,c=review.columns("目录",directory,{3:"product",7:"date"})
+                    common={r[c[3]].strip():_price_date(r.get(c[7]),directory) for i,r in directory if i>h and c[3] in r}
+        except ImportValidationError as exc:
+            review.fail("总目录" if company=="万邦" else "目录",exc)
+            return company
+        definitions={"云途":CHANNEL_DEFINITIONS,"云途CHC":CHC_CHANNEL_DEFINITIONS,
+                     "远朋":YUANPENG_CHANNEL_DEFINITIONS,"壹号":ONE_CHANNEL_DEFINITIONS,
+                     "万邦":WANBANG_SHEETS,"燕文":YANWEN_CHANNEL_DEFINITIONS,
+                     "UBI":UBI_MAIN_CHANNEL_DEFINITIONS,"UBI加拿大":UBI_CANADA_CHANNEL_DEFINITIONS}[company]
+        for d in definitions:
+            sheet=d[0] if company=="万邦" else d.get("sheetName",d.get("fullName"))
+            try:
+                if company=="燕文":
+                    sheet=next((n for n in [sheet,*d.get("sheetAliases",[])] if n in paths),sheet)
+                rows=read(sheet)
+                if company in ("云途","云途CHC"):
+                    channel,errors=_extract_channel(d,_adapt(sheet,rows,_YT,review))
+                elif company=="万邦":
+                    expanded=d[4]!="simple" or any(_label(v) in _LABELS["product"] for _,r in rows[:20] for v in r.values())
+                    parsed=_extract_wanbang_sheet(d,_adapt(sheet,rows,_WB if expanded else _WB_SMALL,review),common)
+                    core=sum(c["key"]!=d[1]+"_uk_rm" for c in parsed)
+                    if core!={"main":2,"simple":1,"us":5}[d[4]]:
+                        _block(f"{sheet}：基础产品数量异常，请核对产品代码")
+                    for c in parsed:
+                        zones={r["zone"] for r in c["rates"] if r["country"]=="澳大利亚"}
+                        if zones and zones!={"1区","2区","3区","4区"}:
+                            _block(f"{sheet}：澳大利亚四区报价不完整")
+                    review.accept(parsed)
+                    continue
+                elif company=="远朋":
+                    spec=_YP_SHORT if d.get("transitColumn")==0 else _YP
+                    adapted=_adapt(sheet,rows,spec,review)
+                    if sheet=="广州E邮宝特货" and _label(dict(rows)[adapted.header_at].get(review.cache[sheet][1][3],""))=="限重(G)":
+                        if any((match:=ONE_WEIGHT_RE.match(r.get(3,""))) and float(match[2])>5 for _,r in adapted):
+                            _block("广州E邮宝限重标为克且超出历史 0–5 kg 范围，请核对单位")
+                        review.notices.append("广州E邮宝表头标 g，历史档位按 kg 使用。本表有 0–2、0–5 两种上限，请核对单位，未确认可选择保留旧价。")
+                    channel,errors=_extract_yuanpeng_channel(d,adapted,common)
+                elif company=="壹号":
+                    spec=_ONE_AU if d.get("layout")=="australia" else _ONE_US if d.get("defaultCountry") else _ONE
+                    channel,errors=_extract_one_channel(d,_adapt(sheet,rows,spec,review),common)
+                elif company=="燕文":
+                    channel,errors=_extract_yanwen_channel(dict(d,resolvedSheetName=sheet),_yanwen_sections(sheet,rows,review))
+                elif company=="UBI":
+                    extract=_extract_ubi_australia_channel if d["layout"]=="australia" else _extract_ubi_country_channel
+                    channel,errors=extract(d,_adapt(sheet,rows,_UBI,review))
+                else:
+                    channel,errors=_extract_ubi_canada_channel(d,_adapt(sheet,rows,_CA,review),common)
+                if errors:
+                    raise ImportValidationError(errors)
+                review.accept([channel])
+            except ImportValidationError as exc:
+                review.fail(sheet,exc)
+        return company
+
+
+_COMPANY_NAMES={"远朋":"远朋物流","万邦":"万邦物流","壹号":"壹号物流","燕文":"燕文物流","UBI加拿大":"UBI加拿大特价"}
+
+
+def _coverage(channel):
+    groups=defaultdict(list)
+    for r in channel["rates"]:
+        groups[(r["country"],r.get("zone") or "")].append((r["minKg"],r["maxKg"]))
+    return groups
+
+
+def _delta(old, new):
+    a,b=_coverage(old),_coverage(new)
+    before={k[0] for k in a}
+    after={k[0] for k in b}
+    reduced=[]
+    for pair, old_ranges in a.items():
+        if pair[0] not in after:
+            continue
+        intervals=sorted(b.get(pair,[]))
+        for start,end in old_ranges:
+            for lo,hi in intervals:
+                if lo<=start+1e-8:
+                    start=max(start,hi)
+            if start<end-1e-8:
+                reduced.append("".join(pair))
+                break
+    changed=sum(sorted(a[k])!=sorted(b[k]) for k in a.keys()&b.keys())
+    return dict(key=new["key"],name=new["name"],oldCount=len(old["rates"]),newCount=len(new["rates"]),
+                oldDate=old.get("effectiveDate") or "",newDate=new["effectiveDate"],
+                added=sorted(after-before),lost=sorted(before-after),reduced=sorted(set(reduced)),
+                tiers=changed,older=(old.get("effectiveDate") or "")>new["effectiveDate"])
+
+
+def review_prices(content,current,options=None):
+    review=_ImportReview(options)
+    try:
+        carrier=_review_book(content,review)
+    except (KeyError,ET.ParseError,zipfile.BadZipFile) as exc:
+        raise ImportValidationError(["工作簿结构异常，请确认选择的是完整 .xlsx 原表"]) from exc
+    company=_COMPANY_NAMES.get(carrier,carrier)
+    existing={v["key"]:v for v in current if v.get("company")==company}
+    others={v["key"] for v in current if v.get("company")!=company}
+    updates={}
+    changes=[]
+    excluded=set(review.options.get("skip",[]))
+    keys=set()
+    for channel in review.accepted:
+        key=channel["key"]
+        if key in keys or key in others or channel["company"]!=company:
+            _block(channel["name"]+"：渠道代码重复或与其他物流商冲突")
+        keys.add(key)
+        delta=_delta(existing.get(key,{"rates":[]}),channel)
+        delta["skip"]=key in excluded
+        changes.append(delta)
+        if key not in excluded:
+            updates[key]=channel
+    retained=[{"key":k,"name":c["name"],"date":c.get("effectiveDate") or "",
+               "reason":"手动保留" if k in excluded else "新表缺失或未通过校验"}
+              for k,c in existing.items() if k not in updates]
+    # Only accepted channels participate in the diff; absent channels remain in place.
+    before=[existing[k] for k in updates if k in existing]
+    comparison=compare_channels(before,list(updates.values()))
+    combined=[updates.get(c["key"],c) for c in current]
+    combined.extend(v for k,v in updates.items() if k not in existing)
+    layouts=list(review.layouts.values())
+    # Only the field addresses, never sample cell contents, go into version metadata.
+    previous=review.options.get("previous",{})
+    snapshots={}
+    for change in changes:
+        key=change["key"]
+        if key not in updates:
+            continue
+        source=updates[key]["rates"][0].get("sourceSheet")
+        signature=[(l["row"],{field:col for field,_,col in l["fields"]})
+                   for l in layouts if l["sheet"]==source]
+        if signature:
+            snapshots[key]=json.dumps(signature,sort_keys=True,separators=(",",":"))
+            change["layoutChanged"]=bool(previous.get(key) and previous[key]!=snapshots[key])
+    for info in layouts:
+        if not info.get("rows"):
+            info["rows"]=[[info["row"],"当前表头"]]
+    risk=any((c["lost"] or c["reduced"] or c["older"]) and not c["skip"] for c in changes)
+    return dict(updatedCompany=company,channels=combined,**comparison,review={
+        "carrier":carrier,"carriers":[name for name,_,_ in _carrier_schemas()],
+        "problems":review.problems,"notices":review.notices,"manual":review.manual,
+        "retained":retained,"changes":changes,"layouts":layouts,"sheets":review.sheet_choices,
+        "snapshots":snapshots,"accepted":list(updates),"ack":bool(review.problems or retained or risk or review.manual or review.notices or excluded),
+    })
+
+
+def parse_price_workbook(content: bytes) -> list[dict[str, Any]]:
+    return _strict_import(content)
+
+
+def _strict_import(content, expected=None):
+    review = _ImportReview({})
+    try:
+        carrier = _review_book(content,review)
+        if expected and carrier != expected:
+            _block(f"请选择{expected}原表")
+    except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
+        _block("无法读取 Excel 工作簿结构，请使用完整的 .xlsx 原表")
+    if review.problems or not review.accepted:
+        _block("；".join(p["reason"] for p in review.problems) or "没有有效渠道")
+    return review.accepted
 
 
 def merge_company_channels(

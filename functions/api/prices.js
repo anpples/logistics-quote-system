@@ -115,8 +115,52 @@ export async function onRequestPut(context) {
         ])
       );
   const updatedCompany = String(input.updatedCompany || "");
+  // A reviewed import may replace only explicitly accepted keys. Rebuild
+  // everything else from the active snapshot, including held/absent channels.
+  let reviewMeta = {};
+  if (input.scope) {
+    const {keys, layouts = {}} = input.scope;
+    const error = () => json({error:"预览与更新渠道不一致，请重新检查原表"},400);
+    if (!updatedCompany || !Array.isArray(keys) || !keys.length || new Set(keys).size!==keys.length) return error();
+    const selected = new Set(keys);
+    const changes = new Map(input.channels.filter(c => selected.has(c.key)).map(c=>[c.key,c]));
+    if (changes.size !== keys.length) return error();
+    for (const channel of changes.values()) {
+      if (channel.company!==updatedCompany || !channel.rates.length) return error();
+      const groups = new Map();
+      for (const r of channel.rates) {
+        if (!r.country.trim() || !(r.maxKg > r.minKg) || r.minKg < 0 ||
+            [r.minKg,r.maxKg,r.pricePerKg,r.registrationFee,r.incrementKg??0,r.minimumWeightKg??0,
+             r.firstWeightFee??0,r.continuationFee??0].some(v=>!Number.isFinite(v)||v<0)) return error();
+        const id = JSON.stringify([r.country,r.zone || ""]);
+        if (!groups.has(id)) groups.set(id,[]);
+        groups.get(id).push(r);
+      }
+      for (const rows of groups.values()) {
+        rows.sort((a,b)=>a.minKg-b.minKg);
+        if (rows.some((r,i)=>i>0 && r.minKg < rows[i-1].maxKg-1e-9)) return error();
+      }
+    }
+    const held=[];
+    if (stored) {
+      const merged=[];
+      for (const c of stored.channels) {
+        if (selected.has(c.key) && c.company!==updatedCompany) return error();
+        if (c.company===updatedCompany && !selected.has(c.key)) held.push(c.key);
+        merged.push(changes.get(c.key)||c);
+        changes.delete(c.key);
+      }
+      input.channels=merged.concat([...changes.values()]);
+    }
+    const saved = {...companyVersions[updatedCompany]?.layouts};
+    for(const key of keys) {
+      if(typeof layouts[key]==="string" && layouts[key].length<12000) saved[key]=layouts[key];
+    }
+    reviewMeta={layouts:saved,held};
+  }
   if (updatedCompany && companies.includes(updatedCompany)) {
     companyVersions[updatedCompany] = {
+      ...reviewMeta,
       sourceFile: String(input.sourceFile || "网页上传价格表"),
       updatedAt: now,
       versionId,

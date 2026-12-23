@@ -66,7 +66,7 @@
     }
   }
 
-  async function preview(file, currentChannels, onProgress) {
+  async function preview(file, currentChannels, onProgress, settings) {
     if (!file || !file.name.toLowerCase().endsWith(".xlsx")) {
       throw new Error("只支持 .xlsx 文件");
     }
@@ -83,6 +83,11 @@
       "/tmp/current-prices.json",
       new TextEncoder().encode(JSON.stringify(currentChannels))
     );
+    var versions = (root.LOGISTICS_PRICE_META || {}).companyVersions || {};
+    var previous = Object.assign({}, ...Object.values(versions).map(function(v){return v.layouts||{};}));
+    pyodide.FS.writeFile("/tmp/mapping.json", new TextEncoder().encode(JSON.stringify(
+      Object.assign({},settings||{}, {previous:previous})
+    )));
     var resultText = await pyodide.runPythonAsync(`
 import json
 import traceback
@@ -91,29 +96,15 @@ def _web_price_preview():
     stage = "读取新价格表"
     try:
         with open("/tmp/logistics-price.xlsx", "rb") as handle:
-            incoming = parse_price_workbook(handle.read())
+            content = handle.read()
         stage = "读取当前共享价格"
         with open("/tmp/current-prices.json", "r", encoding="utf-8") as handle:
             current = json.load(handle)
-        if not incoming:
-            raise ImportValidationError(["未读取到有效渠道，未更新价格"])
-        company = incoming[0]["company"]
-        stage = company + "渠道校验"
-        old_company = [channel for channel in current if channel.get("company") == company]
-        other_keys = {channel.get("key") for channel in current if channel.get("company") != company}
-        keys = [channel.get("key") for channel in incoming]
-        if len(set(keys)) != len(keys) or other_keys.intersection(keys):
-            raise ImportValidationError([company + "渠道代码重复或与其他物流商冲突，已停止更新"])
-        stage = company + "差异预览"
-        comparison = compare_channels(old_company, incoming)
-        # Preserve untouched carriers verbatim; the server still validates the full snapshot.
-        merged = merge_company_channels(current, incoming)
-        return json.dumps({
-            "ok": True,
-            "updatedCompany": incoming[0]["company"],
-            "channels": merged,
-            **comparison,
-        }, ensure_ascii=False, separators=(",", ":"))
+        with open("/tmp/mapping.json", "r", encoding="utf-8") as handle:
+            settings = json.load(handle)
+        stage = "匹配字段与检查费率"
+        return json.dumps({"ok": True, **review_prices(content, current, settings)},
+                          ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     except ImportValidationError as exc:
         return json.dumps({"ok": False, "errors": exc.errors}, ensure_ascii=False)
     except Exception as exc:
@@ -125,6 +116,9 @@ def _web_price_preview():
 
 _web_price_preview()
 `);
+    ["/tmp/logistics-price.xlsx","/tmp/current-prices.json","/tmp/mapping.json"].forEach(function(path){
+      pyodide.FS.unlink(path);
+    });
     var result = JSON.parse(resultText);
     if (!result.ok) {
       throw new Error((result.errors || ["价格表检查未通过"]).join("；"));
@@ -134,6 +128,7 @@ _web_price_preview()
       filename: file.name,
       updatedCompany: result.updatedCompany,
       channels: result.channels,
+      review: result.review,
       summary: result.summary,
       details: result.details,
       detailsTruncated: result.detailsTruncated,
