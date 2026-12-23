@@ -28,7 +28,37 @@ ONE_WEIGHT_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(?:KG)?\s*$",
     re.IGNORECASE,
 )
-ONE_DATE_RE = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,2})")
+PRICE_DATE_RE = re.compile(
+    r"(?<!\d)(20\d{2})(?:\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})日?|(\d{2})(\d{2}))(?!\d)"
+)
+
+
+class _SheetRows(list):
+    """Carry Excel's workbook-local epoch without mutating numeric rate cells."""
+    def __init__(self, book):
+        super().__init__()
+        props = ET.fromstring(book.read("xl/workbook.xml")).find("m:workbookPr", NS)
+        self.date1904 = props is not None and props.get("date1904", "").lower() in ("1", "true")
+
+
+def _price_date(value, rows=(), *, serial=True):
+    """Only allow serials in known date fields. Never guess from price or file name."""
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    dates = set()
+    for match in PRICE_DATE_RE.finditer(text):
+        year, month, day, mm, dd = match.groups()
+        try:
+            dates.add(datetime(int(year), int(month or mm), int(day or dd)).date())
+        except ValueError:
+            return "未识别"
+    if dates:
+        return next(iter(dates)).isoformat() if len(dates) == 1 else "未识别"
+    if serial and re.fullmatch(r"\d{5}(?:\.\d+)?", text):
+        origin = datetime(1904, 1, 1) if getattr(rows, "date1904", False) else datetime(1899, 12, 30)
+        day = origin + timedelta(days=int(text.split(".")[0]))
+        if 2000 <= day.year <= 2099:
+            return day.date().isoformat()
+    return "未识别"
 
 CHANNEL_DEFINITIONS = [
     {
@@ -635,7 +665,7 @@ def _read_sheet(
     book: zipfile.ZipFile, shared: list[str], sheet_path: str
 ) -> list[tuple[int, dict[int, str]]]:
     root = ET.fromstring(book.read(sheet_path))
-    result = []
+    result = _SheetRows(book)
     for row in root.findall(".//m:sheetData/m:row", NS):
         values: dict[int, str] = {}
         for cell in row.findall("m:c", NS):
@@ -668,10 +698,13 @@ def _extract_effective_date(rows: list[tuple[int, dict[int, str]]]) -> str:
     for row_number, values in rows:
         if row_number > 4:
             break
-        for value in values.values():
-            match = re.search(r"生效时间[：:]\s*(\d{4}-\d{2}-\d{2})", value)
-            if match:
-                return match.group(1)
+        for col, value in values.items():
+            label = re.search(r"生效(?:时间|日期)\s*[：:]?\s*(.*)", value)
+            if label:
+                raw = label.group(1) or values.get(col + 1, "")
+                date = _price_date(raw, rows)
+                if date != "未识别":
+                    return date
     return "未识别"
 
 
@@ -840,14 +873,14 @@ def parse_yuntu_workbook(content: bytes) -> list[dict[str, Any]]:
     return channels
 
 
-def _normalized_shangpai_text(text: str) -> str:
+def _catalog_text(text: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).upper()
 
 
-def _shangpai_columns(
+def _catalog_columns(
     headers: dict[int, str], labels: dict[int, tuple[str, ...]],
 ) -> dict[int, int]:
-    normalized = {col: _normalized_shangpai_text(value) for col, value in headers.items()}
+    normalized = {col: _catalog_text(value) for col, value in headers.items()}
     matched = {}
     for field, aliases in labels.items():
         columns = [col for col, value in normalized.items() if value in aliases]
@@ -861,7 +894,7 @@ def _shangpai_catalogue(
 ) -> dict[str, tuple[str, str]]:
     header = next(
         ((row, columns) for row, values in rows
-         if len(columns := _shangpai_columns(values, SHANGPAI_DIRECTORY_LABELS)) == 3),
+         if len(columns := _catalog_columns(values, SHANGPAI_DIRECTORY_LABELS)) == 3),
         None,
     )
     if not header:
@@ -872,19 +905,19 @@ def _shangpai_catalogue(
     for row, values in rows:
         if row <= header_row:
             continue
-        if any(_normalized_shangpai_text(value) == "附件名称" for value in values.values()):
+        if any(_catalog_text(value) == "附件名称" for value in values.values()):
             break
         name = values.get(columns[1], "").strip()
-        code = _normalized_shangpai_text(values.get(columns[2], ""))
+        code = _catalog_text(values.get(columns[2], ""))
         if not name and not code:
             continue
-        date = re.search(r"\d{4}-\d{2}-\d{2}", values.get(columns[3], ""))
-        if not name or not code or not date:
+        date = _price_date(values.get(columns[3], ""), rows)
+        if not name or not code or date == "未识别":
             errors.append(f"{sheet_name}：第 {row} 行缺少产品名称、代码或有效日期")
         elif code in entries:
             errors.append(f"{sheet_name}：产品代码 {code} 重复")
         else:
-            entries[code] = (name, date.group())
+            entries[code] = (name, date)
     if errors or not entries:
         raise ImportValidationError(errors or [f"{sheet_name}：没有有效产品条目"])
     return entries
@@ -904,7 +937,7 @@ def _extract_shangpai_channel(
         9: ("挂号费(RMB/票)", "挂号费(CNY/票)"),
     }
     header = next(
-        ((row, cols) for row, values in rows[:12] if len(cols := _shangpai_columns(values, labels)) == len(labels)),
+        ((row, cols) for row, values in rows[:12] if len(cols := _catalog_columns(values, labels)) == len(labels)),
         None,
     )
     if not header:
@@ -917,7 +950,7 @@ def _extract_shangpai_channel(
         if row <= header_row:
             continue
         fields = {col: values.get(source, "").strip() for col, source in columns.items()}
-        weight = _normalized_shangpai_text(fields[5])
+        weight = _catalog_text(fields[5])
         match = WEIGHT_RE.fullmatch(weight)
         if match or (fields[2] == expected_country and any(fields[col] for col in (5, 8, 9))):
             try:
@@ -956,11 +989,11 @@ def parse_shangpai_workbook(
         except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
             raise ImportValidationError(["无法读取 Excel 工作簿结构"]) from exc
         definitions = {item["key"]: item for item in SHANGPAI_CHANNEL_DEFINITIONS}
-        known_names = {_normalized_shangpai_text(item["fullName"]) for item in definitions.values()}
+        known_names = {_catalog_text(item["fullName"]) for item in definitions.values()}
         directory_candidates = []
         sheet_codes = {}
         for name, headers in heads.items():
-            values = [_normalized_shangpai_text(v) for row in headers for v in row.values()]
+            values = [_catalog_text(v) for row in headers for v in row.values()]
             codes = {
                 match for value in values
                 for match in re.findall(r"产品代码:([A-Z][A-Z0-9-]*)", value)
@@ -969,11 +1002,11 @@ def parse_shangpai_workbook(
             }
             if codes:
                 sheet_codes[name] = codes
-            if any(len(_shangpai_columns(row, SHANGPAI_DIRECTORY_LABELS)) == 3 for row in headers):
+            if any(len(_catalog_columns(row, SHANGPAI_DIRECTORY_LABELS)) == 3 for row in headers):
                 directory_candidates.append(name)
         recognized = (
             any(codes & SHANGPAI_PRODUCT_CODES.keys() for codes in sheet_codes.values())
-            or any(_normalized_shangpai_text(name) in known_names for name in paths)
+            or any(_catalog_text(name) in known_names for name in paths)
         )
         if not recognized and allow_unrecognized:
             return []
@@ -1211,14 +1244,9 @@ def parse_wanbang_workbook(content: bytes) -> list[dict[str, Any]]:
             raise ImportValidationError(["万邦缺少工作表：" + "、".join(missing)])
         directory = _read_sheet(book, shared, paths["总目录"])
         date_text = dict(directory).get(5, {}).get(2, "")
-        date_match = re.search(r"(\d{4})[.年/-](\d{1,2})[.月/-](\d{1,2})", date_text)
-        if not date_match:
-            raise ImportValidationError(["万邦总目录未识别生效日期"])
-        effective_date = (
-            f"{int(date_match.group(1)):04d}-"
-            f"{int(date_match.group(2)):02d}-"
-            f"{int(date_match.group(3)):02d}"
-        )
+        effective_date = _price_date(date_text, directory)
+        if effective_date == "未识别":
+            raise ImportValidationError(["万邦总目录 B5：请检查生效日期，支持 Excel 日期或年/月/日"])
         channels = []
         for definition in WANBANG_SHEETS:
             rows = _read_sheet(book, shared, paths[definition[0]])
@@ -1248,13 +1276,9 @@ def _one_effective_dates(
     dates = {}
     for _, values in rows:
         lookup = values.get(3, "").strip()
-        match = ONE_DATE_RE.search(values.get(7, ""))
-        if lookup and match:
-            dates[lookup] = (
-                f"{int(match.group(1)):04d}-"
-                f"{int(match.group(2)):02d}-"
-                f"{int(match.group(3)):02d}"
-            )
+        date = _price_date(values.get(7, ""), rows)
+        if lookup and date != "未识别":
+            dates[lookup] = date
     return dates
 
 
@@ -1640,22 +1664,44 @@ def parse_one_workbook(content: bytes) -> list[dict[str, Any]]:
 def _yuanpeng_directory_metadata(
     rows: list[tuple[int, dict[int, str]]],
 ) -> dict[str, dict[str, str]]:
-    metadata = {}
-    for _, values in rows:
-        channel_name = values.get(3, "").strip()
-        date_match = ONE_DATE_RE.search(values.get(6, ""))
-        if not channel_name:
+    # Match headings, not absolute C/D/F positions. Only map configured services.
+    headings = {
+        1: ("渠道名称", "产品名称", "线路名称"),
+        2: ("生效日期", "生效时间", "价格生效日期", "价格生效时间"),
+        3: ("参考时效(工作日)", "参考时效", "时效(工作日)", "时效", "参考时效(天)"),
+    }
+    for header_row, values in rows:
+        columns = _catalog_columns(values, headings)
+        if {1, 2}.issubset(columns):
+            break
+    else:
+        raise ImportValidationError(["远朋目录：需要唯一的渠道名称和生效日期列，请检查表头"])
+    targets = {}
+    for definition in YUANPENG_CHANNEL_DEFINITIONS:
+        for key in (definition["fullName"], definition.get("dateLookup")):
+            if key:
+                targets[_catalog_text(key)] = key
+    metadata, errors = {}, []
+    for row, values in rows:
+        if row <= header_row:
             continue
-        metadata[channel_name] = {
-            "effectiveDate": (
-                f"{int(date_match.group(1)):04d}-"
-                f"{int(date_match.group(2)):02d}-"
-                f"{int(date_match.group(3)):02d}"
-                if date_match
-                else "未识别"
-            ),
-            "transitTime": values.get(4, "").strip(),
-        }
+        name = targets.get(_catalog_text(values.get(columns[1], "")))
+        if not name:
+            continue
+        raw = values.get(columns[2], "")
+        date = _price_date(raw, rows)
+        if date == "未识别":
+            errors.append(f"第{row}行 {name}（{raw[:24] or '空白'}）")
+            continue
+        item = {"effectiveDate": date, "transitTime": values.get(columns.get(3), "").strip()}
+        if name in metadata and metadata[name] != item:
+            raise ImportValidationError([f"远朋目录第{row}行：{name} 重复且日期或时效不一致"])
+        metadata[name] = item
+    if errors:
+        raise ImportValidationError([
+            f"远朋目录第{columns[2]}列有{len(errors)}处日期无效：" + "、".join(errors[:3])
+            + "。请使用 Excel 日期或 YYYY-MM-DD，并检查公式是否有结果。"
+        ])
     return metadata
 
 
@@ -1701,7 +1747,7 @@ def _extract_yuanpeng_channel(
 ) -> tuple[dict[str, Any], list[str]]:
     errors = _validate_yuanpeng_header(definition, rows)
     lookup = definition.get("dateLookup", definition["fullName"])
-    metadata = directory_metadata.get(lookup, {})
+    metadata = directory_metadata.get(definition["fullName"]) or directory_metadata.get(lookup, {})
     default_transit = metadata.get("transitTime", "")
     current_country = ""
     current_zone = ""
@@ -1880,13 +1926,9 @@ def _yanwen_effective_date(
         if source_row > 4:
             break
         for value in values.values():
-            match = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", value)
-            if match:
-                return (
-                    f"{int(match.group(1)):04d}-"
-                    f"{int(match.group(2)):02d}-"
-                    f"{int(match.group(3)):02d}"
-                )
+            date = _price_date(value, rows, serial=False)
+            if date != "未识别":
+                return date
     return "未识别"
 
 
@@ -2207,22 +2249,8 @@ def parse_yanwen_workbook(content: bytes) -> list[dict[str, Any]]:
     return channels
 
 
-def _parse_ubi_date(value: str) -> str:
-    text = str(value or "").strip()
-    match = re.search(r"(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})", text)
-    if match:
-        return (
-            f"{int(match.group(1)):04d}-"
-            f"{int(match.group(2)):02d}-"
-            f"{int(match.group(3)):02d}"
-        )
-    try:
-        serial = float(text)
-    except ValueError:
-        return "未识别"
-    if serial < 1:
-        return "未识别"
-    return (datetime(1899, 12, 30) + timedelta(days=serial)).strftime("%Y-%m-%d")
+def _parse_ubi_date(value: str, rows=()) -> str:
+    return _price_date(value, rows)
 
 
 def _validate_ubi_main_header(
@@ -2289,7 +2317,7 @@ def _extract_ubi_australia_channel(
         if not current_zone:
             errors.append(f"{definition['name']}：第{source_row}行未识别澳大利亚分区")
             continue
-        row_date = _parse_ubi_date(values.get(12, ""))
+        row_date = _parse_ubi_date(values.get(12, ""), rows)
         if effective_date == "未识别" and row_date != "未识别":
             effective_date = row_date
         raw_rates.append(
@@ -2383,7 +2411,7 @@ def _extract_ubi_country_channel(
                 "registrationFee": _clean_number(registration_fee),
                 "sourceSheet": definition["sheetName"],
                 "sourceRow": source_row,
-                "effectiveDate": _parse_ubi_date(values.get(12, "")),
+                "effectiveDate": _parse_ubi_date(values.get(12, ""), rows),
             }
         )
     if len(candidates) != 1:
@@ -2558,7 +2586,7 @@ def parse_ubi_canada_workbook(content: bytes) -> list[dict[str, Any]]:
             (
                 parsed
                 for _, values in directory_rows
-                for parsed in [_parse_ubi_date(values.get(7, ""))]
+                for parsed in [_parse_ubi_date(values.get(7, ""), directory_rows)]
                 if parsed != "未识别"
             ),
             "未识别",
